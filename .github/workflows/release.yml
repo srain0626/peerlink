@@ -4,6 +4,8 @@ on:
     tags: ["v*.*.*"]
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -20,7 +22,9 @@ jobs:
             echo "tag v$tag != VERSION $ver" >&2; exit 1
           fi
       - name: test
-        run: python3 test_peerlink.py
+        run: |
+          python3 test_peerlink.py
+          python3 deploy/test_peerlink_update.py
       - name: package
         run: |
           name="peerlink-${GITHUB_REF_NAME}"
@@ -32,6 +36,21 @@ jobs:
           tar -czf "dist/$name.tar.gz" -C dist "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           ls -la dist
+      # 업데이터(deploy/peerlink-update.py)가 gh attestation verify로
+      # 이 tarball이 이 워크플로에서 빌드됐음을 검증한다. 체크섬은
+      # 전송 손상 검사용이고, 공급망 신뢰는 attestation이 담당한다.
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/peerlink-${{ github.ref_name }}.tar.gz
+      - name: verify attestation (업데이터와 같은 명령)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "dist/peerlink-${GITHUB_REF_NAME}.tar.gz" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+            --deny-self-hosted-runners
       - name: publish release
         env:
           GH_TOKEN: ${{ github.token }}

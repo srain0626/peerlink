@@ -31,6 +31,14 @@ BASE = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("PEERLINK_HOME", BASE)).expanduser()
 DEFAULT_DB = DATA_DIR / "peerlink.db"
 DEFAULT_PORT = 8765
+# POST/PATCH 본문 상한. 무제한으로 읽으면 거대 본문 하나로 메모리를
+# 고갈시킬 수 있어, 상한 초과 시 본문을 읽지 않고 413으로 끊는다.
+MAX_BODY_BYTES = int(os.environ.get("PEERLINK_MAX_BODY_BYTES",
+                                    str(4 * 1024 * 1024)))
+# blue/green 슬롯별 관리 포트(127.0.0.1 전용). 공유 포트 health는
+# REUSEPORT 분산 때문에 어느 슬롯이 답했는지 알 수 없어, 전환 검증과
+# SSE 드레인은 이 포트로 슬롯을 1:1로 찌른다. 0이면 관리 서버를 끈다.
+SLOT_ADMIN_PORTS = {"a": 18767, "b": 18768}
 DEFAULT_ACP_CMD = os.environ.get("PEERLINK_ACP_CMD",
                                  "openpickle-acp serve").split()
 
@@ -243,6 +251,10 @@ class Bus:
         # health 1회당 연결 31개 잔류). 여기서 확실히 닫는다.
         c = sqlite3.connect(self.db_path, timeout=30)
         c.row_factory = sqlite3.Row
+        # blue/green 두 슬롯이 같은 DB를 동시에 쓰는 전환 구간 대비:
+        # WAL + busy_timeout으로 쓰기 경합 시 즉시 실패하지 않고 대기한다.
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=30000")
         c.execute("PRAGMA cache_size=-256")  # 연결당 페이지 캐시 256KiB 상한
         try:
             yield c
@@ -1326,13 +1338,77 @@ class Platform:
 
 
 class App:
-    def __init__(self, bus, bridge, tokens, port, public_url=None):
+    def __init__(self, bus, bridge, tokens, port, public_url=None, slot=None):
         self.bus, self.bridge, self.tokens, self.port = bus, bridge, tokens, port
         self.public_url = (public_url or f"http://127.0.0.1:{port}").rstrip("/")
         self.oauth = OAuthStore(bus)
         self.sse_sessions = {}  # session_id -> (wfile, lock) 레거시 SSE 전송용
         self.qwen_bridge = None
         self.platform = Platform(bus, tokens)
+        # blue/green 슬롯 식별자와 SSE 드레인 상태. 드레인 중에는 새
+        # SSE 연결을 503으로 막아 재연결이 새 슬롯으로 가게 하고,
+        # 기존 세션은 종료될 때까지(상한 안에서) 기다린다.
+        self.slot = slot or os.environ.get("PEERLINK_SLOT") or None
+        self._draining = False
+        self._drain_lock = threading.Lock()
+        self._streams = set()  # MCP SSE 외 스트리밍 응답(A2A 등) 추적
+
+    @property
+    def draining(self):
+        with self._drain_lock:
+            return self._draining
+
+    def begin_drain(self):
+        with self._drain_lock:
+            self._draining = True
+        return self.stream_count()
+
+    def end_drain(self):
+        with self._drain_lock:
+            self._draining = False
+
+    def stream_count(self):
+        with self._drain_lock:
+            return len(self.sse_sessions) + len(self._streams)
+
+    def wait_drained(self, timeout):
+        """기존 스트림이 모두 끝날 때까지 최대 timeout초 대기.
+        남은 스트림 수를 반환한다(0이면 완전 드레인)."""
+        if not (timeout == timeout and timeout > 0):  # NaN·음수 방어
+            timeout = 0.0
+        deadline = time.time() + timeout
+        while True:
+            remaining = self.stream_count()
+            if remaining == 0 or time.time() >= deadline:
+                return remaining
+            time.sleep(0.05)
+
+    def register_sse(self, sid, wfile, lock):
+        """드레인 중이 아닐 때만 SSE 세션을 원자적으로 등록한다.
+        검사와 등록이 분리되면 드레인 완료 판정 뒤에 새 세션이
+        끼어들 수 있어 같은 락 안에서 처리한다."""
+        with self._drain_lock:
+            if self._draining:
+                return False
+            self.sse_sessions[sid] = (wfile, lock)
+            return True
+
+    def unregister_sse(self, sid):
+        with self._drain_lock:
+            self.sse_sessions.pop(sid, None)
+
+    def try_begin_stream(self):
+        """MCP SSE 외 스트림 시작. 드레인 중이면 None."""
+        with self._drain_lock:
+            if self._draining:
+                return None
+            token = object()
+            self._streams.add(token)
+            return token
+
+    def end_stream(self, token):
+        with self._drain_lock:
+            self._streams.discard(token)
 
     # ------------------------------------------------------ 피어 레지스트리
     # 기본 피어 4개는 token-<peer>.txt 파일, 추가 피어는 DB peers 테이블
@@ -1552,6 +1628,9 @@ class App:
                        for t in tasks[peer]["tasks"])
         out = {"ok": True,
                 "version": VERSION,
+                "slot": self.slot,
+                "draining": self.draining,
+                "sse_sessions": self.stream_count(),
                 "mode": "acp-bridge" if self.bridge else "web-peer",
                 "peers": list(peers),
                 "public_url": self.public_url,
@@ -2143,6 +2222,67 @@ def make_handler(app):
             self._send(code, json.dumps(obj, ensure_ascii=False),
                        "application/json; charset=utf-8", extra_headers)
 
+        def _too_large(self):
+            # 본문을 다 읽지 않고 끊으므로 연결 재사용은 불가능하다.
+            self.close_connection = True
+            self._json(413, {"error": "payload too large",
+                             "max_body_bytes": MAX_BODY_BYTES},
+                       {"Connection": "close"})
+            return None
+
+        def handle_expect_100(self):
+            # Expect: 100-continue 클라이언트는 본문을 보내기 전에
+            # 상한 초과를 알려줘 거대 본문 전송 자체를 막는다.
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                length = 0
+            if length > MAX_BODY_BYTES:
+                self._too_large()
+                return False
+            return super().handle_expect_100()
+
+        def _read_body(self):
+            """요청 본문을 MAX_BODY_BYTES 상한 안에서 읽는다.
+            상한 초과 시 413을 보내고 None, 형식 오류 시 400 후 None."""
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                chunks, total = [], 0
+                while True:
+                    size_line = self.rfile.readline(65536).strip()
+                    try:
+                        size = int(size_line.split(b";")[0], 16)
+                        if size < 0:
+                            raise ValueError("negative chunk size")
+                    except ValueError:
+                        self.close_connection = True
+                        self._json(400, {"error": "bad chunk size"},
+                                   {"Connection": "close"})
+                        return None
+                    if size == 0:
+                        # 트레일러를 빈 줄까지 소비한다.
+                        while True:
+                            line = self.rfile.readline(65536)
+                            if line in (b"\r\n", b"\n", b""):
+                                break
+                        break
+                    total += size
+                    if total > MAX_BODY_BYTES:
+                        return self._too_large()
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline(65536)  # 청크 뒤 CRLF
+                return b"".join(chunks)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self._json(400, {"error": "bad Content-Length"})
+                return None
+            if length < 0:
+                self._json(400, {"error": "bad Content-Length"})
+                return None
+            if length > MAX_BODY_BYTES:
+                return self._too_large()
+            return self.rfile.read(length) if length else b""
+
         def _identity(self, q):
             token = (self.headers.get("X-Peerlink-Token")
                      or self.headers.get("x-api-key")
@@ -2573,9 +2713,19 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
 
         def _a2a_stream(self, payload, me):
             """A2A message/stream: 작업 상태 전이를 SSE로 흘린다."""
+            stream_token = app.try_begin_stream()
+            if stream_token is None:
+                return self._json(503, {"error": "draining",
+                                        "slot": app.slot},
+                                  {"Retry-After": "1"})
             rid = payload.get("id")
-            task, error = app.a2a_send(payload.get("params", {}), me)
+            try:
+                task, error = app.a2a_send(payload.get("params", {}), me)
+            except Exception:
+                app.end_stream(stream_token)
+                raise
             if error:
+                app.end_stream(stream_token)
                 return self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {
                     "code": error[0], "message": error[1]}})
             self.send_response(200)
@@ -2615,13 +2765,16 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            finally:
+                app.end_stream(stream_token)
             return
 
         def do_PATCH(self):
             from urllib.parse import urlparse
             path = urlparse(self.path).path.rstrip("/") or "/"
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length) if length else b""
+            raw = self._read_body()
+            if raw is None:
+                return
             try:
                 payload = json.loads(raw or b"{}")
             except json.JSONDecodeError:
@@ -2638,6 +2791,7 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                 self._json(404, {"error": "not found"})
 
         def do_HEAD(self):
+            from urllib.parse import urlparse
             path = urlparse(self.path).path.rstrip("/") or "/"
             if path == "/mcp":
                 self.send_response(200)
@@ -2694,31 +2848,60 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                         {"WWW-Authenticate":
                          f'Bearer resource_metadata="{app.public_url}'
                          '/.well-known/oauth-protected-resource"'})
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
-                self.send_header("X-Accel-Buffering", "no")
-                self.end_headers()
                 sid = secrets.token_hex(16)
                 lock = threading.Lock()
-                app.sse_sessions[sid] = (self.wfile, lock)
-                log(f"mcp sse open peer={me} session={sid[:8]}")
+                if not app.register_sse(sid, self.wfile, lock):
+                    # 드레인 중인 구 슬롯: 새 SSE를 막아 재연결이
+                    # 새 슬롯으로 가게 한다.
+                    return self._json(503, {"error": "draining",
+                                            "slot": app.slot},
+                                      {"Retry-After": "1"})
                 try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    log(f"mcp sse open peer={me} session={sid[:8]}")
                     with lock:
                         self.wfile.write(
                             f"event: endpoint\ndata: {app.public_url}/mcp"
                             f"?session_id={sid}\n\n".encode())
                         self.wfile.flush()
+                    next_ping = time.time() + 15
+                    drain_notified = False
+                    import select as _select
+                    import socket as _socket
                     while True:
-                        time.sleep(15)
-                        with lock:
-                            self.wfile.write(b": ping\n\n")
-                            self.wfile.flush()
+                        # 클라이언트 종료를 ping 주기(15초)보다 빨리
+                        # 감지해야 드레인 대기가 제때 끝난다.
+                        readable, _, _ = _select.select(
+                            [self.connection], [], [], 0.5)
+                        if readable:
+                            try:
+                                peek = self.connection.recv(
+                                    1, _socket.MSG_PEEK)
+                            except OSError:
+                                break
+                            if not peek:
+                                break
+                            time.sleep(0.5)  # 읽을 데이터가 있어도 바쁘게 돌지 않게
+                        if app.draining and not drain_notified:
+                            drain_notified = True
+                            with lock:
+                                self.wfile.write(
+                                    b": peerlink draining, reconnect\n\n")
+                                self.wfile.flush()
+                        if time.time() >= next_ping:
+                            next_ping = time.time() + 15
+                            with lock:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 finally:
-                    app.sse_sessions.pop(sid, None)
+                    app.unregister_sse(sid)
                 log(f"mcp sse closed peer={me}")
                 return
             me = self._identity(q)
@@ -2788,24 +2971,10 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
             q = parse_qs(u.query)
             path = u.path.rstrip("/") or "/"
             # Gemini(OpenAuth/Google) 클라이언트는 chunked 전송을 쓸 수 있다.
-            # BaseHTTPRequestHandler는 chunked를 풀어주지 않으므로 직접 읽는다.
-            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                chunks = []
-                while True:
-                    size_line = self.rfile.readline(65536).strip()
-                    try:
-                        size = int(size_line.split(b";")[0], 16)
-                    except ValueError:
-                        break
-                    if size == 0:
-                        self.rfile.readline(65536)
-                        break
-                    chunks.append(self.rfile.read(size))
-                    self.rfile.readline(65536)
-                raw = b"".join(chunks)
-            else:
-                length = int(self.headers.get("Content-Length", 0))
-                raw = self.rfile.read(length) if length else b""
+            # _read_body가 chunked를 풀면서 MAX_BODY_BYTES 상한을 강제한다.
+            raw = self._read_body()
+            if raw is None:
+                return
             if path.startswith("/api/") or path.startswith("/v1/"):
                 try:
                     payload = json.loads(raw or b"{}")
@@ -2859,7 +3028,7 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                                          "\n\n").encode())
                             wfile.flush()
                     except (BrokenPipeError, ConnectionResetError):
-                        app.sse_sessions.pop(sid, None)
+                        app.unregister_sse(sid)
                     return self._send(202, b"", "application/json")
                 return self._json(200, resp)
             me = self._identity(q)
@@ -2963,6 +3132,81 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
     return Handler
 
 
+def make_admin_handler(app):
+    """슬롯 전용 관리 핸들러(127.0.0.1 전용 포트).
+
+    공유 포트와 달리 이 포트는 슬롯 하나에만 닿으므로, 업데이터가
+    새 슬롯 health를 1:1로 검증하고 구 슬롯 SSE 드레인을 지시할 수
+    있다. 인증은 루프백 바인딩으로 대신한다(외부 노출 금지)."""
+    class AdminHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def _json(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _status(self):
+            return {"ok": True, "version": VERSION, "slot": app.slot,
+                    "draining": app.draining,
+                    "sse_sessions": app.stream_count()}
+
+        def do_GET(self):
+            from urllib.parse import urlparse
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            if path == "/health":
+                return self._json(200, self._status())
+            return self._json(404, {"error": "not found"})
+
+        def do_POST(self):
+            from urllib.parse import urlparse, parse_qs
+            u = urlparse(self.path)
+            path = u.path.rstrip("/") or "/"
+            q = parse_qs(u.query)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                length = 0
+            if length > 65536:
+                self.close_connection = True
+                return self._json(413, {"error": "payload too large"})
+            raw = self.rfile.read(length) if length > 0 else b""
+            if path == "/drain":
+                timeout = q.get("timeout", [None])[0]
+                if timeout is None and raw:
+                    try:
+                        timeout = json.loads(raw).get("timeout")
+                    except (json.JSONDecodeError, AttributeError):
+                        timeout = None
+                try:
+                    timeout = float(timeout) if timeout is not None else 10.0
+                    if timeout != timeout or timeout in (float("inf"),
+                                                          float("-inf")):
+                        raise ValueError("non-finite timeout")
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "bad timeout"})
+                # 상한을 둬 관리 요청 하나가 무기한 매달리지 않게 한다.
+                timeout = min(max(timeout, 0.0), 60.0)
+                app.begin_drain()
+                remaining = app.wait_drained(timeout)
+                log(f"drain slot={app.slot} timeout={timeout} "
+                    f"remaining={remaining}")
+                return self._json(200, {**self._status(),
+                                        "drained": remaining == 0,
+                                        "remaining": remaining})
+            if path == "/undrain":
+                app.end_drain()
+                log(f"undrain slot={app.slot}")
+                return self._json(200, self._status())
+            return self._json(404, {"error": "not found"})
+
+    return AdminHandler
+
+
 class ReusePortHTTPServer(ThreadingHTTPServer):
     """SO_REUSEPORT 동시 바인딩 허용: 무중단 업데이트 때 새 인스턴스를
     같은 포트에 먼저 띄우고 health 확인 후 구 인스턴스를 내린다."""
@@ -2979,8 +3223,10 @@ def serve(args):
         bridge = PickleBridge(bus, acp_cmd, poll_interval=args.poll_interval,
                               retry_interval=args.retry_interval)
         bridge.start()
+    slot = getattr(args, "slot", None) or os.environ.get("PEERLINK_SLOT")
     app = App(bus, bridge, load_or_create_tokens(), args.port,
-              public_url=args.public_url or os.environ.get("PEERLINK_PUBLIC_URL"))
+              public_url=args.public_url or os.environ.get("PEERLINK_PUBLIC_URL"),
+              slot=slot)
     qwen_url = os.environ.get("PEERLINK_QWEN_URL")
     if qwen_url:
         key = os.environ.get("PEERLINK_QWEN_KEY", "")
@@ -3007,6 +3253,27 @@ def serve(args):
         server = ReusePortHTTPServer((args.bind, args.port), make_handler(app))
     log(f"peerlink {VERSION} listening on http://{args.bind}:{args.port} "
         f"(db={args.db}, mode={'web-peer' if bridge is None else 'acp-bridge'})")
+    # 슬롯 관리 서버: --admin-port > PEERLINK_ADMIN_PORT > 슬롯 기본값.
+    # 구 유닛(인자 없음)에서도 slot-*.env의 환경변수로 켜진다.
+    admin_port = getattr(args, "admin_port", None)
+    if admin_port is None:
+        env_port = os.environ.get("PEERLINK_ADMIN_PORT")
+        if env_port:
+            admin_port = int(env_port)
+        elif slot in SLOT_ADMIN_PORTS:
+            admin_port = SLOT_ADMIN_PORTS[slot]
+        else:
+            admin_port = 0
+    admin_server = None
+    if admin_port:
+        # 바인딩 실패는 슬롯 오설정(포트 중복)이므로 조용히 넘기지
+        # 않는다. 관리 포트 없는 슬롯은 1:1 검증을 깨뜨린다.
+        admin_server = ThreadingHTTPServer(("127.0.0.1", admin_port),
+                                           make_admin_handler(app))
+        admin_server.daemon_threads = True
+        threading.Thread(target=admin_server.serve_forever,
+                         daemon=True).start()
+        log(f"peerlink admin slot={slot} on http://127.0.0.1:{admin_port}")
     import signal as _signal
     def _stop(signum, frame):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -3017,6 +3284,9 @@ def serve(args):
         pass
     time.sleep(float(os.environ.get("PEERLINK_DRAIN_SECONDS", "2")))
     server.server_close()
+    if admin_server is not None:
+        admin_server.shutdown()
+        admin_server.server_close()
 
 
 
@@ -3251,6 +3521,11 @@ def main():
     s = sub.add_parser("serve", help="서버 실행")
     s.add_argument("--db", default=str(DEFAULT_DB))
     s.add_argument("--bind", default="127.0.0.1")
+    s.add_argument("--slot", choices=["a", "b"], default=None,
+                   help="blue/green 슬롯 식별자(기본: PEERLINK_SLOT)")
+    s.add_argument("--admin-port", type=int, default=None,
+                   help="슬롯 전용 관리 포트(127.0.0.1, 0=끔. "
+                        "기본: PEERLINK_ADMIN_PORT 또는 슬롯 기본값)")
     s.add_argument("--public-url", default=None,
                    help="외부 공개 베이스 URL (OAuth/MCP 메타데이터용)")
     s.add_argument("--no-acp", action="store_true",

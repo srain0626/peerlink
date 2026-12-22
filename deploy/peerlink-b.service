@@ -2,17 +2,19 @@
 Description=peerlink server (slot b, blue/green zero-downtime)
 After=network.target peerlink.socket
 Requires=peerlink.socket
+# 구 단일 유닛과 동시에 돌면 같은 포트를 두고 경합한다.
+Conflicts=peerlink.service
 
 [Service]
 Sockets=peerlink.socket
 Type=simple
 EnvironmentFile=%h/peerlink-app/peerlink.env
 EnvironmentFile=%h/peerlink-app/slot-b.env
-ExecStart=/usr/bin/python3 ${PEERLINK_VERSION_DIR}/peerlink.py --port 8765 serve --no-acp --bind 127.0.0.1
+ExecStart=/usr/bin/python3 ${PEERLINK_VERSION_DIR}/peerlink.py --port 8765 serve --no-acp --bind 127.0.0.1 --slot b --admin-port 18768
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
 MemoryMax=2G
 
-[Install]
-WantedBy=default.target
+# [Install] 없음: 부팅 기동은 peerlink-reconcile.service가
+# state.json의 활성 슬롯 하나만 골라 담당한다.

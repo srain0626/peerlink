@@ -1,0 +1,13 @@
+[Unit]
+Description=peerlink boot reconciler (start only the active slot from state.json)
+After=network.target peerlink.socket
+Wants=peerlink.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PEERLINK_APP_DIR=%h/peerlink-app
+ExecStart=/usr/bin/python3 %h/peerlink-app/peerlink-reconcile.py
+
+[Install]
+WantedBy=default.target

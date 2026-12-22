@@ -60,15 +60,29 @@ if [ ! -f "$APP_DIR/peerlink.env" ]; then
     echo "PEERLINK_HOME=$DATA_DIR"
     [ -n "$PUBLIC_URL" ] && echo "PEERLINK_PUBLIC_URL=$PUBLIC_URL"
     echo "PEERLINK_REPO=$REPO"
+    echo "# 릴리즈 attestation 검증: required(기본, 실패 시 업데이트 중단)|warn|off"
+    echo "#PEERLINK_ATTESTATION=required"
   } > "$APP_DIR/peerlink.env"
   chmod 600 "$APP_DIR/peerlink.env"
 fi
-echo "PEERLINK_VERSION_DIR=$DEST" > "$APP_DIR/slot-a.env"
-echo "PEERLINK_VERSION_DIR=$DEST" > "$APP_DIR/slot-b.env"
+# 슬롯 env에는 버전 디렉토리와 함께 슬롯 식별자·관리 포트를 적는다.
+# 구 유닛으로 기동돼도 새 코드가 환경변수로 슬롯을 알 수 있게 하기 위함.
+{
+  echo "PEERLINK_VERSION_DIR=$DEST"
+  echo "PEERLINK_SLOT=a"
+  echo "PEERLINK_ADMIN_PORT=18767"
+} > "$APP_DIR/slot-a.env"
+{
+  echo "PEERLINK_VERSION_DIR=$DEST"
+  echo "PEERLINK_SLOT=b"
+  echo "PEERLINK_ADMIN_PORT=18768"
+} > "$APP_DIR/slot-b.env"
 cp "$SRC_DIR/deploy/peerlink-update.py" "$APP_DIR/peerlink-update.py"
-chmod +x "$APP_DIR/peerlink-update.py"
+cp "$SRC_DIR/deploy/peerlink-reconcile.py" "$APP_DIR/peerlink-reconcile.py"
+chmod +x "$APP_DIR/peerlink-update.py" "$APP_DIR/peerlink-reconcile.py"
 cp "$SRC_DIR/deploy/peerlink-a.service" "$SRC_DIR/deploy/peerlink-b.service" \
    "$SRC_DIR/deploy/peerlink.socket" \
+   "$SRC_DIR/deploy/peerlink-reconcile.service" \
    "$SRC_DIR/deploy/peerlink-update.service" \
    "$SRC_DIR/deploy/peerlink-update.timer" \
    "$HOME/.config/systemd/user/"
@@ -77,22 +91,35 @@ if [ "$APP_DIR" != "$HOME/peerlink-app" ]; then
   sed -i "s|%h/peerlink-app|$APP_DIR|g" \
     "$HOME/.config/systemd/user/peerlink-a.service" \
     "$HOME/.config/systemd/user/peerlink-b.service" \
+    "$HOME/.config/systemd/user/peerlink-reconcile.service" \
     "$HOME/.config/systemd/user/peerlink-update.service"
 fi
 systemctl --user daemon-reload
 
-# 기존 단일 유닛이 돌고 있으면 내리고 슬롯 a로 전환.
-# 구 코드는 SO_REUSEPORT가 없어 이 첫 전환만 짧은 재시작이 생긴다.
-if systemctl --user is-active --quiet peerlink.service; then
-  echo "기존 peerlink.service 종료 후 슬롯 a 기동 (첫 전환)"
-  systemctl --user stop peerlink.service
+# 구 단일 유닛은 실행 여부와 무관하게 반드시 내리고 disable한다.
+# enabled인 채 남으면 재부팅 때 슬롯과 경합한다. disable 뒤에도
+# enabled로 보이면 설치를 실패로 처리한다(보장).
+if systemctl --user cat peerlink.service >/dev/null 2>&1; then
+  if systemctl --user is-active --quiet peerlink.service; then
+    echo "기존 peerlink.service 종료 후 슬롯 a로 전환 (첫 전환)"
+    systemctl --user stop peerlink.service
+  fi
+  # masked 등 disable이 거부되는 상태도 아래 enabled 검사로 판정한다.
   systemctl --user disable peerlink.service || true
 fi
-systemctl --user enable --now peerlink.socket
-systemctl --user enable --now peerlink-a.service
-systemctl --user disable peerlink-b.service 2>/dev/null || true
+if systemctl --user is-enabled --quiet peerlink.service 2>/dev/null; then
+  echo "peerlink.service disable 실패: 여전히 enabled" >&2
+  exit 1
+fi
+# 슬롯 유닛의 enable 심링크는 지운다. 부팅 기동은 reconciler가
+# state.json의 활성 슬롯 하나만 골라 담당한다.
+systemctl --user disable peerlink-a.service peerlink-b.service 2>/dev/null || true
 printf '{"version": "%s", "slot": "a"}\n' "$VERSION" > "$APP_DIR/state.json"
 ln -sfn "$DEST" "$APP_DIR/current"
+systemctl --user enable --now peerlink.socket
+# reconciler를 지금 실행해 state.json 기준 활성 슬롯(a)을 기동한다.
+systemctl --user enable peerlink-reconcile.service
+systemctl --user restart peerlink-reconcile.service
 systemctl --user enable --now peerlink-update.timer
 
 for i in $(seq 1 30); do

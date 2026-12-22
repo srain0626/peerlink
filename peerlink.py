@@ -87,12 +87,17 @@ def parse_pl(body, peers=None):
         frm = to = None
     else:
         frm, to = route.split(">", 1)
+        # 그룹 간 주소 "이름@그룹id"의 접미사는 라우팅 정보일 뿐
+        # 피어 이름이 아니다. 린터 대조 전에 떼어낸다.
+        frm = (frm or "").split("@")[0]
+        to = (to or "").split("@")[0]
         known = peers if peers is not None else DEFAULT_PEERS
         # 대소문자는 자동 교정한다 (Muse-fnhid vs muse-fnhid 사례).
-        # 에이전트 이름 자체가 대문자를 포함할 수 있어 소문자 키로 대조한다.
+        # 등록된 에이전트 이름(대문자 포함)이 정본이다. 소문자 키로 대조해
+        # 등록명 표기 그대로 인정하므로 이름 자체로는 경고가 나지 않는다.
         canon = {str(p).lower(): p for p in known}
-        frm = canon.get((frm or "").lower(), frm)
-        to = canon.get((to or "").lower(), to)
+        frm = canon.get(frm.lower(), frm)
+        to = canon.get(to.lower(), to)
         for peer in (frm, to):
             if peer not in known and not (
                     peers is None and PEER_NAME_RE.fullmatch(
@@ -314,21 +319,35 @@ class Bus:
             r = c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
             return dict(r) if r else None
 
+    @staticmethod
+    def _recipient_match(peer):
+        """수신자 주소 정규화 매칭 조건.
+
+        저장 표기가 "이름", "이름@그룹id", 대소문자 변형으로 섞여 있어도
+        같은 에이전트로 본다. LIKE 와일드카드(_ %)는 이스케이프한다.
+        """
+        esc = (peer.replace("\\", "\\\\").replace("%", "\\%")
+               .replace("_", "\\_"))
+        return ("(LOWER(recipient)=LOWER(?)"
+                " OR LOWER(recipient) LIKE LOWER(?) ESCAPE '\\')",
+                (peer, esc + "@%"))
+
     def inbox(self, peer, unread_only=False, limit=50):
-        q = "SELECT * FROM messages WHERE (recipient=? OR recipient LIKE ?)"
+        cond, args = self._recipient_match(peer)
+        q = f"SELECT * FROM messages WHERE {cond}"
         if unread_only:
             q += " AND read=0"
         q += " ORDER BY id DESC LIMIT ?"
         with self._conn() as c:
-            return [dict(r) for r in c.execute(q, (peer, peer + "@%", limit))][::-1]
+            return [dict(r) for r in c.execute(q, (*args, limit))][::-1]
 
     def unread_stats(self, peer):
         """health용: 본문을 로드하지 않고 미읽음 수와 최신 id만 센다."""
+        cond, args = self._recipient_match(peer)
         with self._conn() as c:
             r = c.execute(
                 "SELECT COUNT(*) AS n, MAX(id) AS latest FROM messages"
-                " WHERE (recipient=? OR recipient LIKE ?) AND read=0",
-                (peer, peer + "@%")).fetchone()
+                f" WHERE {cond} AND read=0", args).fetchone()
             return {"count": r["n"], "latest_id": r["latest"] or 0}
 
     def recent(self, limit=50):
@@ -580,7 +599,7 @@ class Bus:
         q = "SELECT * FROM tasks"
         cond, args = [], []
         if assignee:
-            cond.append("assignee=?"); args.append(assignee)
+            cond.append("LOWER(assignee)=LOWER(?)"); args.append(assignee)
         if open_only:
             cond.append("state IN ('assigned','working')")
         if cond:
@@ -597,7 +616,7 @@ class Bus:
         with self._conn() as c:
             for peer in peers:
                 rows = [self._public_task(r, now) for r in c.execute(
-                    "SELECT * FROM tasks WHERE assignee=?"
+                    "SELECT * FROM tasks WHERE LOWER(assignee)=LOWER(?)"
                     " AND state IN ('assigned','working')"
                     " ORDER BY prio, created_at", (peer,))]
                 out[peer] = {
@@ -1213,6 +1232,78 @@ class Platform:
                 "SELECT id, group_id, owner_id, name, kind, created FROM agents"
                 " WHERE group_id=? ORDER BY id", (group_id,))]
 
+    def all_agents(self):
+        """전 그룹 에이전트 (health·린터·주소 정규화의 정본 목록)."""
+        with self.bus._conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT a.id, a.group_id, a.owner_id, a.name, a.kind,"
+                " a.created, g.name AS group_name, g.topology,"
+                " g.lead_agent_id FROM agents a"
+                " JOIN groups g ON g.id=a.group_id ORDER BY a.group_id, a.id")]
+
+    def canonical_names(self):
+        """소문자 이름 -> 등록명(정본). 전 그룹 기준."""
+        return {a["name"].lower(): a["name"] for a in self.all_agents()}
+
+    def normalize_addresses(self):
+        """기존 메시지·작업의 주소 표기를 등록명으로 통일한다 (멱등).
+
+        수신자 "muse-fnhid@2"/"Muse-fnhid"/"muse@1"처럼 섞인 표기 때문에
+        읽음 처리가 깨지고 미읽음이 영원히 남았다. @그룹id 접미사는
+        그룹 간 라우팅 정보로 유지하되 이름 부분은 등록명으로 바꾼다.
+        이미 종결된(answered/cancelled/delivered, 작업 done/cancelled)
+        메시지는 읽음 처리해 미읽음 재매칭을 마친다.
+        반환: {"messages": n, "tasks": n, "marked_read": n}
+        """
+        canon = self.canonical_names()
+        if not canon:
+            return {"messages": 0, "tasks": 0, "marked_read": 0}
+
+        def fix(addr, own_group=None):
+            if not addr:
+                return addr
+            name, at, gid = str(addr).partition("@")
+            reg = canon.get(name.lower())
+            if not reg:
+                return addr
+            # 자기 그룹 주소의 @그룹id는 접미사를 떼어 표기를 통일한다.
+            if at and gid.isdigit() and int(gid) != own_group:
+                return f"{reg}@{gid}"
+            return reg
+
+        changed_m = changed_t = 0
+        with self.bus.lock, self.bus._conn() as c:
+            for r in c.execute("SELECT id, sender, recipient, group_id"
+                               " FROM messages"):
+                s2 = fix(r["sender"], r["group_id"])
+                r2 = fix(r["recipient"], r["group_id"])
+                if (s2, r2) != (r["sender"], r["recipient"]):
+                    c.execute("UPDATE messages SET sender=?, recipient=?"
+                              " WHERE id=?", (s2, r2, r["id"]))
+                    changed_m += 1
+            for r in c.execute(
+                    "SELECT id, assigner, assignee, original_assignee"
+                    " FROM tasks"):
+                vals = tuple(fix(r[k]).split("@")[0] for k in
+                             ("assigner", "assignee", "original_assignee"))
+                if vals != (r["assigner"], r["assignee"],
+                            r["original_assignee"]):
+                    c.execute("UPDATE tasks SET assigner=?, assignee=?,"
+                              " original_assignee=? WHERE id=?",
+                              (*vals, r["id"]))
+                    changed_t += 1
+            cur = c.execute(
+                "UPDATE messages SET read=1 WHERE read=0 AND ("
+                " status IN ('answered','cancelled','delivered','failed')"
+                " OR id IN (SELECT message_id FROM tasks"
+                "           WHERE state IN ('done','cancelled','expired')))")
+            marked = cur.rowcount
+        if changed_m or changed_t or marked:
+            log(f"address normalize: messages={changed_m} tasks={changed_t}"
+                f" marked_read={marked}")
+        return {"messages": changed_m, "tasks": changed_t,
+                "marked_read": marked}
+
     def agent_by_name(self, group_id, name):
         with self.bus._conn() as c:
             r = c.execute("SELECT * FROM agents WHERE group_id=? AND name=?",
@@ -1374,6 +1465,9 @@ class App:
         self.sse_sessions = {}  # session_id -> (wfile, lock) 레거시 SSE 전송용
         self.qwen_bridge = None
         self.platform = Platform(bus, tokens)
+        # 주소 표기 정규화 마이그레이션 (멱등). 구 슬롯과 동시 운용 중에도
+        # 인박스 매칭이 정규화돼 있어 표기가 다시 섞여도 읽음이 깨지지 않는다.
+        self.address_migration = self.platform.normalize_addresses()
         # blue/green 슬롯 식별자와 SSE 드레인 상태. 드레인 중에는 새
         # SSE 연결을 503으로 막아 재연결이 새 슬롯으로 가게 하고,
         # 기존 세션은 종료될 때까지(상한 안에서) 기다린다.
@@ -1451,6 +1545,14 @@ class App:
         for r in rows:
             if r["name"] not in names:
                 names.append(r["name"])
+        return tuple(names)
+
+    def all_agent_names(self):
+        """전 그룹 등록 에이전트 이름 (PL 린터 정본). 기본 피어 포함."""
+        names = list(self.peers())
+        for a in self.platform.all_agents():
+            if a["name"] not in names:
+                names.append(a["name"])
         return tuple(names)
 
     def peer_for_token(self, token):
@@ -1557,7 +1659,7 @@ class App:
         # 수신자 "이름@그룹id"는 그룹 간 소통 (open 링크 필요).
         # PL2: 헤더의 re/prio를 읽어 저장한다. PL1도 그대로 수신한다.
         # strict는 단계적: 형식 위반은 거부하지 않고 meta.pl_warnings에 남긴다.
-        warnings, pl = parse_pl(body, peers=self.peers())
+        warnings, pl = parse_pl(body, peers=self.all_agent_names())
         hdr = pl["header"]
         eff = hdr.get("kind") if pl["version"] else kind
         if reply_to is None:
@@ -1584,16 +1686,18 @@ class App:
                 target_group = int(gid)
             except ValueError:
                 raise ValueError(f"bad recipient {recipient}")
-        if target_group == 1 and group_id == 1 and target_name not in self.peers() \
-                and not self.platform.agent_by_name(1, target_name):
+        if target_group == 1 and group_id == 1 \
+                and target_name.lower() not in self.platform.canonical_names():
             raise ValueError(f"bad recipient {recipient}")
-        # 수신자 이름 대소문자 정규화 (에이전트 이름에 대문자가 있을 수 있다)
+        # 수신자 주소 정규화: 이름은 등록명(정본)으로, @그룹id 접미사는
+        # 그룹 간 전송일 때만 유지한다. 같은 그룹인데 @2를 붙여 보내면
+        # 접미사를 떼어 저장 표기를 하나로 통일한다 (읽음 깨짐 방지).
         for a in self.platform.agents(target_group):
             if a["name"].lower() == target_name.lower():
                 target_name = a["name"]
-                recipient = (f"{target_name}@{target_group}"
-                             if "@" in recipient else target_name)
                 break
+        recipient = (f"{target_name}@{target_group}"
+                     if target_group != group_id else target_name)
         if target_group != group_id:
             link = self.platform.open_link(group_id, target_group)
             if not link:
@@ -1782,7 +1886,13 @@ class App:
             except ValueError:
                 pass
         peers = self.peers()
-        tasks = self.bus.task_stats(peers)
+        # 전 그룹 에이전트를 health에 노출한다. 그룹 2(Fnhid)처럼 기본
+        # 채널 밖 에이전트가 감시 사각지대에 있던 문제 해결.
+        agents = self.platform.all_agents()
+        agent_names = [a["name"] for a in agents]
+        stat_names = list(peers) + [n for n in agent_names
+                                    if n not in peers]
+        tasks = self.bus.task_stats(stat_names)
         def working(peer):
             return any(t["state"] == "working" and not t["stale"]
                        for t in tasks[peer]["tasks"])
@@ -1826,12 +1936,45 @@ class App:
                            "prio_default": 2, "prio0": "muse only",
                            "strict": "warn+feedback (meta.pl_warnings, system 피드백)"}
         out["violations_recent"] = kv_json("violations_recent") or []
+        out["address_migration"] = getattr(self, "address_migration", None)
         out["pl_violations"] = {
             peer: int(self.bus.kv_get(f"pl_violations_{peer}", "0") or 0)
-            for peer in peers}
-        out["limits"] = {peer: kv_json(f"limit_{peer}") for peer in peers}
-        out["caps"] = {peer: kv_json(f"cap_{peer}") for peer in peers}
-        for peer in peers:
+            for peer in stat_names}
+        out["limits"] = {peer: kv_json(f"limit_{peer}")
+                         for peer in stat_names}
+        out["caps"] = {peer: kv_json(f"cap_{peer}") for peer in stat_names}
+        def _online(name):
+            seen = self.bus.kv_get(f"last_seen_{name}")
+            if not seen:
+                return False
+            try:
+                return (datetime.now(timezone.utc)
+                        - datetime.fromisoformat(seen)).total_seconds() < 600
+            except ValueError:
+                return False
+        out["agents"] = [{
+            "name": a["name"], "group_id": a["group_id"],
+            "group_name": a["group_name"], "kind": a["kind"],
+            "topology": a["topology"],
+            "lead": a["lead_agent_id"] == a["id"],
+            "online": _online(a["name"]),
+            "last_seen": self.bus.kv_get(f"last_seen_{a['name']}"),
+            "unread": unread(a["name"]),
+            "tasks": tasks[a["name"]],
+            "pl_violations": out["pl_violations"].get(a["name"], 0),
+            "limit": out["limits"].get(a["name"]),
+            "cap": out["caps"].get(a["name"]),
+        } for a in agents]
+        out["groups"] = [{
+            "id": g["id"], "name": g["name"], "topology": g["topology"],
+            "lead": self._lead_of(g["id"]),
+            "agents": [a["name"] for a in agents
+                       if a["group_id"] == g["id"]],
+        } for g in {a["group_id"]: {"id": a["group_id"],
+                                     "name": a["group_name"],
+                                     "topology": a["topology"]}
+                    for a in agents}.values()]
+        for peer in stat_names:
             out.setdefault(f"{peer}_limit", out["limits"][peer])
             out.setdefault(f"{peer}_cap", out["caps"][peer])
             out.setdefault(f"unread_for_{peer}", unread(peer))
@@ -2166,7 +2309,7 @@ class OAuthStore:
             return None
 
 
-def mcp_dispatch(app, req, me):
+def mcp_dispatch(app, req, me, sender_group=None):
     """MCP JSON-RPC 한 건 처리. 알림이면 None."""
     method, params, rid = req.get("method"), req.get("params", {}), req.get("id")
     def ok(result):
@@ -2192,13 +2335,13 @@ def mcp_dispatch(app, req, me):
             props = t["inputSchema"]["properties"]
             for key in ("to", "assignee"):
                 if key in props and "enum" in props[key]:
-                    props[key]["enum"] = list(app.peers())
+                    props[key]["enum"] = list(app.peers()) + [f"{a['name']}@{a['group_id']}" for a in app.platform.all_agents() if a["group_id"] != 1]
         return ok({"tools": tools})
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments", {}) or {}
         try:
-            text = mcp_call_tool(app, name, args, me)
+            text = mcp_call_tool(app, name, args, me, sender_group)
         except Exception as e:  # noqa: BLE001 - 도구 오류는 결과로 돌려준다
             return ok({"content": [{"type": "text", "text": f"오류: {e}"}],
                        "isError": True})
@@ -2207,7 +2350,7 @@ def mcp_dispatch(app, req, me):
     return err(-32601, f"method not found: {method}")
 
 
-def mcp_call_tool(app, name, args, me):
+def mcp_call_tool(app, name, args, me, sender_group=None):
     app.touch_presence(me)
     if name == "peerlink_status":
         return json.dumps(app.health(), ensure_ascii=False, indent=2)
@@ -2238,6 +2381,7 @@ def mcp_call_tool(app, name, args, me):
         recipient = args.get("to") or ("pickle" if me == "muse" else "muse")
         mid = app.post_message(me, recipient, kind, args.get("body", ""),
                                args.get("reply_to") or args.get("re"),
+                               sender_group=sender_group,
                                prio=args.get("prio"))
         log(f"mcp #{mid} {me}->{recipient} {kind}")
         return f"보냄 #{mid} ({me} -> {recipient}, {kind})"
@@ -3127,10 +3271,12 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                     return self._json(403, {"error": "own inbox only"})
                 unread = q.get("unread", ["0"])[0] == "1"
                 msgs = app.bus.inbox(peer, unread)
-                if q.get("peek", ["0"])[0] != "1":
+                if q.get("peek", ["0"])[0] != "1" and peer == me:
+                    # 수신자 표기가 "이름@그룹id"/대소문자 변형이어도
+                    # 내 인박스로 반환된 메시지는 읽음 처리한다.
+                    # (완전일치만 인정하면 그룹 간 메시지가 영원히 미읽음)
                     for m in msgs:
-                        if m["recipient"] == me:
-                            app.bus.mark_read(m["id"])
+                        app.bus.mark_read(m["id"])
                 return self._json(200, {"me": me, "messages": msgs}, cookie)
             if path == "/wait":
                 after = int(q.get("after", ["0"])[0])
@@ -3191,7 +3337,7 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                 if isinstance(req, list):
                     log(f"mcp rpc batch[{len(req)}] peer={me} "
                         f"methods={[r.get('method') if isinstance(r, dict) else type(r).__name__ for r in req]}")
-                    resps = [r for r in (mcp_dispatch(app, x, me) for x in req)
+                    resps = [r for r in (mcp_dispatch(app, x, me, getattr(self, "_agent_group", None)) for x in req)
                              if r is not None]
                     if not resps:
                         return self._send(202, b"", "application/json")
@@ -3201,7 +3347,7 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                     f"params_keys={sorted((req.get('params') or {}).keys()) if isinstance(req.get('params'), dict) else type(req.get('params')).__name__}")
                 if not req:
                     return self._send(202, b"", "application/json")
-                resp = mcp_dispatch(app, req, me)
+                resp = mcp_dispatch(app, req, me, getattr(self, "_agent_group", None))
                 if resp is None:
                     return self._send(202, b"", "application/json")
                 sid = q.get("session_id", [None])[0]

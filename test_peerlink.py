@@ -1107,9 +1107,89 @@ def test_four_fixes():
     assert "refreshAll" in dash
     print("ok: 대시보드 SSE 자동 갱신")
 
+def test_address_normalization():
+    """Fnhid 주소 표기 불일치/읽음 깨짐/health 사각지대 회귀 (2026-12-22)."""
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    tmp = tempfile.mkdtemp(prefix="peerlink-addr-")
+    bus = peerlink.Bus(f"{tmp}/test.db")
+    tokens = {f"tok-{n}": n for n in peerlink.DEFAULT_PEERS}
+    app = peerlink.App(bus, None, tokens, PORT)
+    with bus._conn() as c:
+        c.execute("INSERT INTO groups(name,topology,visibility,created)"
+                  " VALUES('Fnhid','lead','public','2026-12-22')")
+        gid2 = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        c.execute("INSERT INTO agents(group_id,name,kind,token_hash,created)"
+                  " VALUES(?,'Muse-fnhid','http','x','2026-12-22')", (gid2,))
+        lead2 = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        c.execute("INSERT INTO agents(group_id,name,kind,token_hash,created)"
+                  " VALUES(?,'Local-fnhid-server','http','y','2026-12-22')",
+                  (gid2,))
+        c.execute("UPDATE groups SET lead_agent_id=? WHERE id=?",
+                  (lead2, gid2))
+        c.execute("INSERT INTO group_links(group_a,group_b,state,created)"
+                  " VALUES(1,?,'open','2026-12-22')", (gid2,))
+        # 구 표기 잔재: 소문자+@2 미읽음(종결), 같은 그룹 @2 미읽음(열림)
+        c.execute("INSERT INTO messages(ts,sender,recipient,kind,body,"
+                  "status,read,group_id) VALUES('2026-12-22T00:00:00+00:00',"
+                  "'muse','muse-fnhid@2','task','x','answered',0,1)")
+        done_mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        c.execute("INSERT INTO messages(ts,sender,recipient,kind,body,"
+                  "status,read,group_id) VALUES('2026-12-22T00:00:00+00:00',"
+                  "'Muse-fnhid','Local-fnhid-server@2','say','x','open',0,?)",
+                  (gid2,))
+        open_mid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        c.execute("INSERT INTO tasks(message_id,assigner,assignee,"
+                  "original_assignee,kind,state,created_at,updated_at,"
+                  "ack_deadline_at) VALUES(?,'muse','muse-fnhid',"
+                  "'muse-fnhid','task','done',0,0,0)", (done_mid,))
+    # 마이그레이션: 등록명으로 통일 + 종결분 읽음, 열린 건 미읽음 유지
+    res = app.platform.normalize_addresses()
+    assert res["messages"] >= 1 and res["marked_read"] >= 1, res
+    assert bus.get(done_mid)["recipient"] == "Muse-fnhid@2"
+    assert bus.get(done_mid)["read"] == 1
+    assert bus.get(open_mid)["recipient"] == "Local-fnhid-server"
+    assert bus.get(open_mid)["read"] == 0
+    assert bus.task_for_message(done_mid)["assignee"] == "Muse-fnhid"
+    # 인박스 정규화 매칭: 표기가 달라도 잡힌다
+    assert any(m["id"] == open_mid
+               for m in bus.inbox("local-fnhid-server", unread_only=True))
+    assert bus.unread_stats("MUSE-FNHID")["count"] == 0
+    # 발신 정규화: 같은 그룹 @2는 접미사 제거, 그룹 간은 등록명@그룹 유지
+    m1 = app.post_message("Muse-fnhid", "local-fnhid-server@2", "say",
+                          "PL2 say Muse-fnhid>Local-fnhid-server\nnote:hi",
+                          sender_group=gid2)
+    assert bus.get(m1)["recipient"] == "Local-fnhid-server", bus.get(m1)
+    m2 = app.post_message("muse", "muse-fnhid@2", "say",
+                          "PL2 say muse>Muse-fnhid\nnote:hi")
+    assert bus.get(m2)["recipient"] == "Muse-fnhid@2", bus.get(m2)
+    # 린터: 등록명(대문자 포함)과 @그룹 주소는 피어 오류가 아니다
+    w, _ = peerlink.parse_pl(
+        "PL2 ack Muse-fnhid>muse@1 re=1\nstate:WIP",
+        peers=app.all_agent_names())
+    assert not any("피어 오류" in x for x in w), w
+    w2, _ = peerlink.parse_pl(
+        "PL2 say muse>Local-fnhid-server@2\nnote:hi",
+        peers=app.all_agent_names())
+    assert not w2, w2
+    # health: 그룹 2 에이전트 노출
+    app.touch_presence("Muse-fnhid")
+    h = app.health()
+    names = {a["name"]: a for a in h["agents"]}
+    assert names["Muse-fnhid"]["group_id"] == gid2
+    assert names["Muse-fnhid"]["lead"] is True
+    assert names["Muse-fnhid"]["online"] is True
+    assert names["Local-fnhid-server"]["unread"]["count"] >= 1
+    assert "Muse-fnhid" in h["tasks"] and "Local-fnhid-server" in h["tasks"]
+    assert any(g["id"] == gid2 and g["lead"] == "Muse-fnhid"
+               for g in h["groups"])
+    print("ok: 주소 정규화 마이그레이션 + 인박스 매칭 + health 전 그룹 노출")
+
+
 if __name__ == "__main__":
     test_conn_close()
     test_four_fixes()
+    test_address_normalization()
     test_db_wal_and_hot_backup()
     test_parse_ver_semver()
     test_cutover_slot_health_and_drain()

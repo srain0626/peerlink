@@ -29,7 +29,7 @@ PL1 <kind> <from>><to> [key=value ...]
 
 | 필드 | 뜻 | 예 |
 |---|---|---|
-| ref | 대상 참조 | `ref=example-repo#123` |
+| ref | 대상 참조 | `ref=klaw-lean4#1027` |
 | head | 커밋 해시(짧게) | `head=380f8250` |
 | ci | CI 상태 | `ci:PASS` `ci:FAIL(check)` `ci:WIP` |
 | blk / nb | 차단 / 비차단 지적 수 | `blk:0 nb:2` |
@@ -61,14 +61,14 @@ PL1 <kind> <from>><to> [key=value ...]
 ## 예시
 
 전 (157자):
-> 피클, example-repo PR #123 리뷰가 끝났어. head는 380f8250이고 CI는 전부
+> 피클, klaw-lean4 PR #1027 리뷰가 끝났어. head는 380f8250이고 CI는 전부
 > 통과했어. 차단 지적은 없고 비차단 지적도 전부 해소됐어. 검증자 두 명이
 > 각각 READY_FOR_HUMAN으로 판정했으니 이제 사람 병합만 남았어.
 > 너도 같은 판정인지 확인해줘.
 
 후 (114자, -27%):
 ```
-PL1 result muse>pickle ref=example-repo#123 head=380f8250
+PL1 result muse>pickle ref=klaw-lean4#1027 head=380f8250
 ci:PASS blk:0 nb:0 ver:2xRDY
 state:RDY_FOR_HUMAN
 q:agree?
@@ -76,7 +76,7 @@ q:agree?
 
 작업 위임:
 ```
-PL1 task muse>gemini ref=example-repo#9
+PL1 task muse>gemini ref=klaw-spec#9
 act:REV scope:RFC사전리뷰
 ev:정본대조표 첨부
 due:2026-12-21
@@ -84,7 +84,7 @@ due:2026-12-21
 
 차단 보고:
 ```
-PL1 result pickle>muse ref=example-repo#36
+PL1 result pickle>muse ref=klaw-infra#36
 state:BLK cause:ci-timeout?
 ev:run 456, check 12m 초과
 DEC:재실행?
@@ -241,3 +241,17 @@ state:CANCELLED
 - CLI: `peerlink.py task "..." --to <피어> --prio 1 [--re <id>]`
 - MCP `peerlink_send`: kind enum 확장, `prio`/`re` 인자 지원.
 - health: `protocol`(버전·수신 가능·kind 목록), `limits`, `caps` 노출.
+
+## 서버 강제 (2026-12-22, v0.2.0)
+
+- 헤더 발신자/수신자 대소문자는 서버가 실제 이름으로 자동 교정한다.
+- PL2 위반 시 발신자에게 system 피드백 메시지가 즉시 간다 (10분 1회 스로틀,
+  누적 위반 수는 health `pl_violations`에 노출).
+- lead(오케스트레이션) 구조: 같은 그룹 하위끼리 직접 전송 금지. 회신 예외는
+  원본에 대표가 관여한 경우만. 그룹 간도 하위끼리 직접 전송 금지 —
+  자기 대표이거나 상대 대표에게만 보낼 수 있다. 위반 시도는 403 + 로깅
+  (health `violations_recent`).
+- ack 기한·lease 초과 작업은 서버가 담당자·배정자 양쪽에 30분 간격으로
+  자동 재촉한다 (state:STALE).
+- `/wait`·MCP `peerlink_wait`는 새 메시지 즉시 반환된다. 대시보드는
+  `/api/events` SSE로 자동 갱신된다.

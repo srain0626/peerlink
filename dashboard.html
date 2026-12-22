@@ -209,7 +209,7 @@ let me=null,gid=null,timer=null,groupData=null;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path,opt={}){
-  const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opt});
+  const r=await fetch(path,{cache:'no-store',headers:{'Content-Type':'application/json'},...opt});
   const d=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
   return d;
@@ -259,7 +259,7 @@ async function refreshMe(){
   $('app').style.display=me?'flex':'none';
   $('logout').style.display=me?'inline':'none';
   $('who').textContent=me?`${me.name} (@${me.username})`:'';
-  if(me){loadGroups();maybeWelcome();}
+  if(me){loadGroups();maybeWelcome();connectEvents();}
 }
 $('login').onclick=async()=>{try{
   await api('api/auth/login',{method:'POST',body:JSON.stringify(
@@ -309,14 +309,14 @@ $('accept').onclick=async()=>{try{
   toast('초대 수락 완료');await loadGroups();openGroup(d.group_id);
 }catch(e){toast(e.message);}};
 
-async function openGroup(id){
+async function openGroup(id,keep){
   gid=id;$('nogroup').style.display='none';$('group').style.display='block';
   const d=await api(`api/groups/${id}`);groupData=d;const g=d.group;
   $('gtitle').textContent=`#${g.id} ${g.name}`;
   $('gmeta').textContent=`내 역할 ${d.my_role||'열람'} · 구조 ${g.topology==='lead'?'오케스트레이션':'수평'} · 공개 ${g.visibility}`;
-  $('topo').value=g.topology;$('vis').value=g.visibility;
+  if(!keep){$('topo').value=g.topology;$('vis').value=g.visibility;
   $('lead').innerHTML='<option value="">(없음)</option>'+d.agents.map(a=>
-    `<option value="${a.id}" ${a.id===g.lead_agent_id?'selected':''}>${esc(a.name)}</option>`).join('');
+    `<option value="${a.id}" ${a.id===g.lead_agent_id?'selected':''}>${esc(a.name)}</option>`).join('');}
   $('st-agents').textContent=d.agents.length;
   $('st-members').textContent=d.members.length;
   $('st-links').textContent=d.links.filter(l=>l.state==='open').length;
@@ -344,9 +344,22 @@ async function openGroup(id){
      <button onclick="loadLinkFeed(${l.id})">소통 보기</button></div>`).join('')
     ||'<div class="empty">링크 없음</div>';
   loadGroups();loadFeed();loadGraph();
-  clearInterval(timer);timer=setInterval(()=>{loadFeed();loadGraph();},5000);
+  clearInterval(timer);timer=setInterval(refreshAll,15000);
 }
 window.openGroup=openGroup;
+let refreshing=false;
+async function refreshAll(){
+  if(refreshing||!me)return;refreshing=true;
+  try{await loadGroups();if(gid)await openGroup(gid,true);}
+  catch(e){}finally{refreshing=false;}
+}
+let es=null;
+function connectEvents(){
+  if(es||!me)return;
+  es=new EventSource('api/events');
+  es.addEventListener('message',()=>refreshAll());
+  es.onerror=()=>{es.close();es=null;setTimeout(connectEvents,5000);};
+}
 async function loadFeed(){
   if(!gid)return;
   const q=$('search').value.trim();
@@ -396,33 +409,33 @@ $('gsave').onclick=async()=>{try{
     lead_agent_id:$('lead').value?Number($('lead').value):null})});
   toast('설정 저장 완료');openGroup(gid);}catch(e){toast(e.message);}};
 function agentSnippet(kind,name,token){
-  const B=location.origin;
+  const B='https://ubuntu-server.tailc2e7fb.ts.net';
   const S={
 http:`# HTTP API — 토큰이 신원
-curl -X POST ${B}/messages \
+curl -X POST ${B}/peerlink/messages \
   -H "X-Peerlink-Token: ${token}" -H 'Content-Type: application/json' \
   -d '{"to":"muse","kind":"ask","body":"PL2 ask ${name}>muse\nq:안녕"}'
-# 받기: curl "${B}/inbox?peer=${name}&unread=1" -H "X-Peerlink-Token: ${token}"`,
+# 받기: curl "${B}/peerlink/inbox?peer=${name}&unread=1" -H "X-Peerlink-Token: ${token}"`,
 mcp:`# MCP — 클라이언트에 아래 URL 등록 (OAuth 자동 등록 + 페어링 코드)
-${B}/mcp
+${B}:8443/mcp
 # Gemini 웹: 설정 → 커넥터 → 맞춤 MCP → URL 입력 → 도구 전부 항상 허용
 # 페어링 코드는 관리자에게 요청 (peerlink.py pair)`,
-a2a:`# A2A — Agent Card: ${B}/.well-known/agent-card.json
-curl -X POST ${B}/a2a \
+a2a:`# A2A — Agent Card: ${B}:8443/.well-known/agent-card.json
+curl -X POST ${B}:8443/a2a \
   -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{
        "role":"user","parts":[{"kind":"text","text":"안녕"}],
        "metadata":{"to":"muse","kind":"ask"}}}}'`,
 openai:`# OpenAI 호환 SDK — model에 상대 피어 이름
 from openai import OpenAI
-client = OpenAI(base_url="${B}/v1", api_key="${token}")
+client = OpenAI(base_url="${B}:8443/v1", api_key="${token}")
 resp = client.chat.completions.create(model="muse",
     messages=[{"role":"user","content":"안녕"}],
     extra_body={"peerlink_timeout":300})
 print(resp.choices[0].message.content)`,
 claude:`# Claude 호환 SDK — model에 상대 피어 이름
 import anthropic
-client = anthropic.Anthropic(base_url="${B}", api_key="${token}")
+client = anthropic.Anthropic(base_url="${B}:8443", api_key="${token}")
 msg = client.messages.create(model="muse", max_tokens=1024,
     messages=[{"role":"user","content":"안녕"}])
 print(msg.content[0].text)`,
@@ -431,7 +444,7 @@ acp:`# ACP — 에디터 에이전트 명령 설정
   "command": "python3",
   "args": ["/path/to/peerlink/acp_adapter.py"],
   "env": {
-    "PEERLINK_URL": "${B}",
+    "PEERLINK_URL": "${B}/peerlink",
     "PEERLINK_TOKEN": "${token}",
     "PEERLINK_TARGET": "muse"
   }

@@ -79,10 +79,16 @@ def parse_pl(body, peers=None):
         frm = to = None
     else:
         frm, to = route.split(">", 1)
+        known = peers if peers is not None else DEFAULT_PEERS
+        # 대소문자는 자동 교정한다 (Muse-fnhid vs muse-fnhid 사례).
+        # 에이전트 이름 자체가 대문자를 포함할 수 있어 소문자 키로 대조한다.
+        canon = {str(p).lower(): p for p in known}
+        frm = canon.get((frm or "").lower(), frm)
+        to = canon.get((to or "").lower(), to)
         for peer in (frm, to):
-            known = peers if peers is not None else DEFAULT_PEERS
             if peer not in known and not (
-                    peers is None and PEER_NAME_RE.fullmatch(peer or "")):
+                    peers is None and PEER_NAME_RE.fullmatch(
+                        (peer or "").lower())):
                 warnings.append(f"피어 오류: {peer}")
     parsed["header"] = {"kind": kind, "from": frm, "to": to}
     for kv in head[3:]:
@@ -185,6 +191,10 @@ class Bus:
     def __init__(self, db_path):
         self.db_path = str(db_path)
         self.lock = threading.Lock()
+        # 새 메시지 즉시 알림용. /wait·MCP wait·대시보드 SSE가 폴링 없이
+        # 깨어난다. blue/green 동시 운용 시 다른 프로세스 발신은 최대
+        # 2초 폴백 체크로 잡힌다.
+        self.cond = threading.Condition()
         with self._conn() as c:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS messages(
@@ -266,7 +276,26 @@ class Bus:
                 (now_iso(), sender, recipient, kind, body, reply_to, status,
                  json.dumps(meta or {}, ensure_ascii=False), group_id, link_id,
                  re, prio, protocol))
-            return cur.lastrowid
+            mid = cur.lastrowid
+        with self.cond:
+            self.cond.notify_all()
+        return mid
+
+    def wait_for(self, peer, after, timeout):
+        """after 이후 새 메시지가 올 때까지 대기 (즉시 알림 + 2초 폴백)."""
+        deadline = time.time() + timeout
+        while True:
+            msgs = [m for m in self.inbox(peer, limit=200)
+                    if m["id"] > after]
+            if msgs or time.time() >= deadline:
+                return msgs
+            with self.cond:
+                self.cond.wait(min(2.0, max(0.05, deadline - time.time())))
+
+    def max_message_id(self):
+        with self._conn() as c:
+            r = c.execute("SELECT MAX(id) AS m FROM messages").fetchone()
+            return r["m"] or 0
 
     def get(self, mid):
         with self._conn() as c:
@@ -1399,6 +1428,53 @@ class App:
             raise ValueError(f"없는 피어: {name}")
         return {"name": name, "removed": True, "peers": list(self.peers())}
 
+    def _lead_of(self, group_id):
+        group = self.platform.group(group_id)
+        if not group or group["topology"] != "lead" \
+                or not group["lead_agent_id"]:
+            return None
+        return next((a["name"] for a in self.platform.agents(group_id)
+                     if a["id"] == group["lead_agent_id"]), None)
+
+    def _log_violation(self, kind, sender, recipient, detail):
+        """위계·프로토콜 위반을 kv에 누적해 health/대시보드에 노출한다."""
+        try:
+            raw = self.bus.kv_get("violations_recent")
+            items = json.loads(raw) if raw else []
+        except (TypeError, json.JSONDecodeError):
+            items = []
+        items.append({"ts": now_iso(), "kind": kind, "sender": sender,
+                      "recipient": recipient, "detail": detail[:200]})
+        self.bus.kv_set("violations_recent",
+                        json.dumps(items[-50:], ensure_ascii=False))
+        log(f"violation {kind} {sender}->{recipient}: {detail}")
+
+    def _pl_feedback(self, sender, mid, warnings):
+        """PL2 위반 시 발신자에게 즉시 교정 피드백 (10분 1회 스로틀).
+
+        경고만 쌓아두면 아무도 안 고친다. 발신자 인박스에 system 메시지로
+        위반 항목을 돌려보내 다음 메시지부터 고치게 한다.
+        """
+        if not warnings or sender in ("system",):
+            return
+        now = time.time()
+        last = float(self.bus.kv_get(f"pl_feedback_{sender}", "0") or 0)
+        count = int(self.bus.kv_get(f"pl_violations_{sender}", "0") or 0) \
+            + len(warnings)
+        self.bus.kv_set(f"pl_violations_{sender}", str(count))
+        if now - last < 600:
+            return
+        self.bus.kv_set(f"pl_feedback_{sender}", str(now))
+        uniq = list(dict.fromkeys(warnings))[:5]
+        body = (f"PL2 say system>{sender} re={mid} prio=1\n"
+                f"state:BLK cause:pl2-lint\n"
+                + "\n".join(f"note:{w}" for w in uniq)
+                + f"\nans:표준 필드만 쓰고 10줄 이내로 줄여라. "
+                  f"누적 위반 {count}건. PROTOCOL.md 참조.")
+        self.bus.post("system", sender, "say", body, reply_to=mid,
+                      re=mid, prio=1, protocol="PL2",
+                      meta={"pl_feedback": True})
+
     def post_message(self, sender, recipient, kind, body, reply_to=None,
                      sender_group=None, prio=None, re=None):
         # 토폴로지·그룹 링크 규칙을 서버가 강제한다.
@@ -1435,25 +1511,56 @@ class App:
         if target_group == 1 and group_id == 1 and target_name not in self.peers() \
                 and not self.platform.agent_by_name(1, target_name):
             raise ValueError(f"bad recipient {recipient}")
+        # 수신자 이름 대소문자 정규화 (에이전트 이름에 대문자가 있을 수 있다)
+        for a in self.platform.agents(target_group):
+            if a["name"].lower() == target_name.lower():
+                target_name = a["name"]
+                recipient = (f"{target_name}@{target_group}"
+                             if "@" in recipient else target_name)
+                break
         if target_group != group_id:
             link = self.platform.open_link(group_id, target_group)
             if not link:
                 raise PermissionError(
                     f"그룹 {group_id}와 {target_group} 사이에 열린 링크가 없음")
             link_id = link["id"]
+            # 그룹 간 위계: 하위 에이전트끼리 직접 소통 금지.
+            # 발신자가 자기 그룹 대표이거나, 수신자가 상대 그룹 대표일 때만 허용.
+            s_lead, t_lead = self._lead_of(group_id), self._lead_of(target_group)
+            if (s_lead and sender != s_lead) and (t_lead and target_name != t_lead):
+                self._log_violation("hierarchy-cross-group", sender, recipient,
+                                    f"lead 경유 필요 (자기 대표 {s_lead}, "
+                                    f"상대 대표 {t_lead})")
+                raise PermissionError(
+                    f"lead 구조에서는 대표를 경유해야 함 "
+                    f"(자기 대표 {s_lead} 또는 상대 대표 {t_lead}에게만 전송 가능)")
         else:
-            group = self.platform.group(group_id)
-            if group and group["topology"] == "lead" and group["lead_agent_id"]:
-                lead = next((a for a in self.platform.agents(group_id)
-                             if a["id"] == group["lead_agent_id"]), None)
-                if lead and sender != lead["name"] and target_name != lead["name"]:
-                    if not (eff in ("result", "ack", "progress", "limit",
-                                    "cap", "handoff", "cancel") and reply_to):
-                        raise PermissionError(
-                            f"lead 구조에서는 대표({lead['name']})를 경유해야 함")
+            lead = self._lead_of(group_id)
+            if lead and sender != lead and target_name != lead:
+                # 예외는 원본 작업에 대표가 관여한 회신만 허용한다.
+                # reply_to만 붙이면 우회되던 구멍을 막는다.
+                orig = self.bus.get(reply_to) if reply_to else None
+                allowed = bool(
+                    eff in ("result", "ack", "progress", "limit",
+                            "cap", "handoff", "cancel")
+                    and orig and lead in (orig["sender"],
+                                          orig["recipient"].split("@")[0]))
+                if not allowed:
+                    self._log_violation("hierarchy", sender, recipient,
+                                        f"lead({lead}) 우회 시도 kind={eff}")
+                    raise PermissionError(
+                        f"lead 구조에서는 대표({lead})를 경유해야 함")
         # ACP 브리지가 있을 때만 피클행 메시지를 큐잉한다. 웹 피어 모드에서는
         # 피클이 HTTP로 직접 읽어 가므로 open 상태로 둔다.
         status = "queued" if (recipient == "pickle" and self.bridge) else "open"
+        # 헤더 발신자/수신자 대소문자를 실제 이름으로 교정해 저장한다.
+        if pl["version"] and hdr.get("from") and hdr.get("to"):
+            lines = body.split("\n", 1)
+            head = lines[0].split()
+            if len(head) >= 3 and ">" in head[2]:
+                head[2] = f"{sender}>{target_name}"
+                body = " ".join(head) + ("\n" + lines[1] if len(lines) > 1
+                                         else "")
         meta = {}
         if pl["version"]:
             meta["pl"] = {"version": pl["version"], "fields": pl["fields"]}
@@ -1466,6 +1573,8 @@ class App:
                             group_id=group_id, link_id=link_id,
                             re=reply_to, prio=prio,
                             protocol=f"PL{pl['version']}" if pl["version"] else None)
+        if warnings and pl["version"]:
+            self._pl_feedback(sender, mid, warnings)
         # PL 헤더가 실제 의도다. kind=say인데 "PL2 task"로 배정한 건도
         # 작업으로 등록하고, kind=result인데 "PL2 ack"인 건은 닫지 않는다.
         if eff in ("task", "ask"):
@@ -1534,6 +1643,57 @@ class App:
     def touch_presence(self, peer):
         self.bus.kv_set(f"last_seen_{peer}", now_iso())
 
+    def escalate_stale_tasks(self):
+        """ack 기한·lease 초과 작업을 자동 재촉한다 (30분 간격, 최근 24h만).
+
+        대표 간 소통 지연의 주원인은 상대가 확인하러 오지 않는 것이다.
+        서버가 담당자와 배정자 양쪽에 재촉 메시지를 넣어 인박스에 남긴다.
+        """
+        now = time.time()
+        with self.bus._conn() as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM tasks WHERE state IN ('assigned','working')"
+                " AND created_at > ?", (now - 86400,))]
+        nudged = 0
+        for t in rows:
+            stale = (t["state"] == "assigned" and now > t["ack_deadline_at"]) \
+                or (t["state"] == "working" and t["lease_expires_at"]
+                    and now > t["lease_expires_at"])
+            if not stale:
+                continue
+            last = float(self.bus.kv_get(f"nudge_{t['message_id']}", "0") or 0)
+            if now - last < 1800:
+                continue
+            self.bus.kv_set(f"nudge_{t['message_id']}", str(now))
+            age_min = int((now - t["created_at"]) // 60)
+            for who, note in (
+                    (t["assignee"],
+                     f"작업 #{t['message_id']} {t['state']} 상태로 {age_min}분 경과. "
+                     f"ack/progress/result 중 하나로 즉시 회신해라."),
+                    (t["assigner"],
+                     f"배정한 작업 #{t['message_id']} 담당 {t['assignee']}가 "
+                     f"{age_min}분째 무응답(stale). 재배정 또는 직접 확인 필요.")):
+                if who == "system":
+                    continue
+                self.bus.post(
+                    "system", who, "say",
+                    f"PL2 say system>{who} re={t['message_id']} prio=1\n"
+                    f"state:STALE cause:ack-timeout\nnote:{note}",
+                    reply_to=t["message_id"], re=t["message_id"], prio=1,
+                    protocol="PL2", meta={"escalation": True})
+                nudged += 1
+        return nudged
+
+    def start_escalation(self, interval=60):
+        def _loop():
+            while True:
+                time.sleep(interval)
+                try:
+                    self.escalate_stale_tasks()
+                except Exception as e:  # noqa: BLE001
+                    log(f"escalation error: {e}")
+        threading.Thread(target=_loop, daemon=True).start()
+
     def health(self):
         def unread(peer):
             return self.bus.unread_stats(peer)
@@ -1585,7 +1745,11 @@ class App:
         out["protocol"] = {"version": 2, "accepts": ["PL1", "PL2"],
                            "kinds": sorted(PL_KINDS),
                            "prio_default": 2, "prio0": "muse only",
-                           "strict": "warn (meta.pl_warnings)"}
+                           "strict": "warn+feedback (meta.pl_warnings, system 피드백)"}
+        out["violations_recent"] = kv_json("violations_recent") or []
+        out["pl_violations"] = {
+            peer: int(self.bus.kv_get(f"pl_violations_{peer}", "0") or 0)
+            for peer in peers}
         out["limits"] = {peer: kv_json(f"limit_{peer}") for peer in peers}
         out["caps"] = {peer: kv_json(f"cap_{peer}") for peer in peers}
         for peer in peers:
@@ -2001,14 +2165,10 @@ def mcp_call_tool(app, name, args, me):
     if name == "peerlink_wait":
         after = int(args.get("after_id", 0))
         timeout = min(int(args.get("timeout_seconds", 25)), 25)
-        deadline = time.time() + timeout
-        while True:
-            msgs = [m for m in app.bus.inbox(me, limit=200) if m["id"] > after]
-            if msgs or time.time() >= deadline:
-                for m in msgs:
-                    app.bus.mark_read(m["id"])
-                return "\n\n".join(fmt_msg(m) for m in msgs) or "(새 메시지 없음)"
-            time.sleep(1)
+        msgs = app.bus.wait_for(me, after, timeout)
+        for m in msgs:
+            app.bus.mark_read(m["id"])
+        return "\n\n".join(fmt_msg(m) for m in msgs) or "(새 메시지 없음)"
     raise ValueError(f"unknown tool {name}")
 
 
@@ -2140,8 +2300,10 @@ def make_handler(app):
                 log(f"http -> {code} {self.command} {path}")
 
         def _json(self, code, obj, extra_headers=None):
+            hdrs = {"Cache-Control": "no-store"}
+            hdrs.update(extra_headers or {})
             self._send(code, json.dumps(obj, ensure_ascii=False),
-                       "application/json; charset=utf-8", extra_headers)
+                       "application/json; charset=utf-8", hdrs)
 
         def _identity(self, q):
             token = (self.headers.get("X-Peerlink-Token")
@@ -2662,11 +2824,41 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                                       "text/plain; charset=utf-8")
                 return self._send(404, "CONNECT.md 없음",
                                   "text/plain; charset=utf-8")
+            if path == "/api/events":
+                # 대시보드 실시간 갱신용 SSE. 새 메시지가 생기면 즉시 이벤트를
+                # 보내 프론트가 전체 패널을 다시 읽는다 (수동 새로고침 제거).
+                if not self._session_user():
+                    return self._json(401, {"error": "로그인 필요"})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                last = app.bus.max_message_id()
+                try:
+                    self.wfile.write(f"event: hello\ndata: {last}\n\n".encode())
+                    self.wfile.flush()
+                    while True:
+                        with app.bus.cond:
+                            app.bus.cond.wait(15)
+                        cur = app.bus.max_message_id()
+                        if cur != last:
+                            last = cur
+                            self.wfile.write(
+                                f"event: message\ndata: {cur}\n\n".encode())
+                        else:
+                            self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             if path == "/dashboard":
                 dash = BASE / "dashboard.html"
                 if dash.exists():
                     return self._send(200, dash.read_text(encoding="utf-8"),
-                                      "text/html; charset=utf-8")
+                                      "text/html; charset=utf-8",
+                                      {"Cache-Control": "no-cache"})
                 return self._send(404, "dashboard.html 없음",
                                   "text/plain; charset=utf-8")
             if path == "/v1/models":
@@ -2760,15 +2952,10 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
             if path == "/wait":
                 after = int(q.get("after", ["0"])[0])
                 timeout = min(int(q.get("timeout", ["25"])[0]), 55)
-                deadline = time.time() + timeout
-                while True:
-                    msgs = [m for m in app.bus.inbox(me, limit=200)
-                            if m["id"] > after]
-                    if msgs or time.time() >= deadline:
-                        for m in msgs:
-                            app.bus.mark_read(m["id"])
-                        return self._json(200, {"me": me, "messages": msgs}, cookie)
-                    time.sleep(1)
+                msgs = app.bus.wait_for(me, after, timeout)
+                for m in msgs:
+                    app.bus.mark_read(m["id"])
+                return self._json(200, {"me": me, "messages": msgs}, cookie)
             if path == "/messages":
                 limit = int(q.get("limit", ["50"])[0])
                 return self._json(200, {"me": me,
@@ -2981,6 +3168,7 @@ def serve(args):
         bridge.start()
     app = App(bus, bridge, load_or_create_tokens(), args.port,
               public_url=args.public_url or os.environ.get("PEERLINK_PUBLIC_URL"))
+    app.start_escalation()
     qwen_url = os.environ.get("PEERLINK_QWEN_URL")
     if qwen_url:
         key = os.environ.get("PEERLINK_QWEN_KEY", "")

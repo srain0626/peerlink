@@ -5,12 +5,10 @@ import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-PORT = 18769  # SSH 터널 기본 포트(18765)와 충돌 방지
-TEST_HOME = Path(tempfile.mkdtemp(prefix="peerlink-home-"))
-os.environ["PEERLINK_HOME"] = str(TEST_HOME)
+PORT = int(os.environ.get('PEERLINK_TEST_PORT','18765'))
 
 def peer_token(peer):
-    return (TEST_HOME / f"token-{peer}.txt").read_text().strip()
+    return (BASE / f"token-{peer}.txt").read_text().strip()
 
 def req(method, path, payload=None, token=None, raw=False):
     headers = {"Content-Type": "application/json"}
@@ -52,8 +50,8 @@ def test_web_peer():
     proc = start_server(["--no-acp"], tmp)
     try:
         wait_for(lambda: _health(), what="server up")
-        muse = peer_token("muse")
-        pickle = peer_token("pickle")
+        muse = (BASE / "token-muse.txt").read_text().strip()
+        pickle = (BASE / "token-pickle.txt").read_text().strip()
         assert muse != pickle
         h = req("GET", "/health")
         assert h["mode"] == "web-peer" and h["pickle_online"] is False
@@ -126,7 +124,7 @@ def test_acp_bridge():
     try:
         wait_for(lambda: _health() and req("GET", "/health")["pickle_online"],
                  what="mock pickle online")
-        muse = peer_token("muse")
+        muse = (BASE / "token-muse.txt").read_text().strip()
         mid = req("POST", "/say", {"body": "안녕", "kind": "ask"}, muse)["id"]
         replies = wait_for(
             lambda: [m for m in req("GET", "/messages?limit=50", token=muse)["messages"]
@@ -155,8 +153,8 @@ def test_mcp_oauth():
     proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
     try:
         wait_for(lambda: _health(), what="server up")
-        muse = peer_token("muse")
-        gemini = peer_token("gemini")
+        muse = (BASE / "token-muse.txt").read_text().strip()
+        gemini = (BASE / "token-gemini.txt").read_text().strip()
 
         # 디스커버리
         prm = req("GET", "/.well-known/oauth-protected-resource")
@@ -265,8 +263,8 @@ def test_a2a_adapter():
     proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
     try:
         wait_for(lambda: _health(), what="server up")
-        muse = peer_token("muse")
-        gemini = peer_token("gemini")
+        muse = (BASE / "token-muse.txt").read_text().strip()
+        gemini = (BASE / "token-gemini.txt").read_text().strip()
 
         card = req("GET", "/.well-known/agent-card.json")
         assert card["name"] == "peerlink" and card["url"].endswith("/a2a"), card
@@ -444,7 +442,7 @@ def test_compat_apis():
     proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
     try:
         wait_for(lambda: _health(), what="server up")
-        tokens = {p: (TEST_HOME / f"token-{p}.txt").read_text().strip()
+        tokens = {p: (BASE / f"token-{p}.txt").read_text().strip()
                   for p in ("muse", "pickle")}
 
         def call(path, payload, token, header="Authorization"):
@@ -495,9 +493,9 @@ def test_task_queue():
     proc = start_server(["--no-acp"], tmp)
     try:
         wait_for(lambda: _health(), what="server up")
-        muse = peer_token("muse")
-        pickle = peer_token("pickle")
-        gemini = peer_token("gemini")
+        muse = (BASE / "token-muse.txt").read_text().strip()
+        pickle = (BASE / "token-pickle.txt").read_text().strip()
+        gemini = (BASE / "token-gemini.txt").read_text().strip()
 
         mid = req("POST", "/say", {"body": "일 해줘", "kind": "task",
                                    "to": "pickle"}, muse)["id"]
@@ -555,7 +553,7 @@ def test_add_agent():
     proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
     try:
         wait_for(lambda: _health(), what="server up")
-        muse = peer_token("muse")
+        muse = (BASE / "token-muse.txt").read_text().strip()
         r = cli("add-agent", "antigravity", "--kind", "mcp")
         assert r.returncode == 0, r.stderr + r.stdout
         assert "serverUrl" in r.stdout and "/mcp" in r.stdout
@@ -615,9 +613,9 @@ def test_pl2_protocol():
     proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
     try:
         wait_for(lambda: _health(), what="server up")
-        muse = peer_token("muse")
-        pickle = peer_token("pickle")
-        gemini = peer_token("gemini")
+        muse = (BASE / "token-muse.txt").read_text().strip()
+        pickle = (BASE / "token-pickle.txt").read_text().strip()
+        gemini = (BASE / "token-gemini.txt").read_text().strip()
         h = req("GET", "/health")
         assert h["protocol"]["version"] == 2 and "progress" in h["protocol"]["kinds"], h["protocol"]
 
@@ -998,7 +996,120 @@ def test_admin_drain_and_body_limit():
             stop(p)
 
 
+def test_conn_close():
+    """_conn은 블록 종료 시 연결을 닫아야 한다 (2026-12-22 메모리 누수 회귀).
+
+    sqlite3.Connection 컨텍스트 매니저는 close하지 않아, 닫지 않으면
+    연결이 GC까지 살아남아 페이지 캐시·fd를 들고 RSS가 차올랐다.
+    """
+    import gc, sqlite3
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    tmp = tempfile.mkdtemp(prefix="peerlink-conn-")
+    bus = peerlink.Bus(f"{tmp}/test.db")
+    bus.kv_set("k", "v")
+    assert bus.kv_get("k") == "v"
+    fd_before = len(os.listdir("/proc/self/fd"))
+    for _ in range(300):
+        bus.kv_get("k")
+        bus.unread_stats("muse")
+    lingering = [o for o in gc.get_objects() if type(o) is sqlite3.Connection]
+    fd_after = len(os.listdir("/proc/self/fd"))
+    assert not lingering, f"닫히지 않은 연결 {len(lingering)}개 잔류"
+    assert fd_after <= fd_before + 2, f"fd 증가 {fd_before} -> {fd_after}"
+    # 예외 시 rollback + close
+    try:
+        with bus._conn() as c:
+            c.execute("INSERT INTO kv(k,v) VALUES('x','1')")
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert bus.kv_get("x") is None
+    print("ok: _conn close/rollback (연결·fd 잔류 없음)")
+
+
+def test_four_fixes():
+    """대표 지연/PL2/대시보드/위계 네 문제 회귀 (2026-12-22)."""
+    import threading
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    tmp = tempfile.mkdtemp(prefix="peerlink-4fix-")
+    bus = peerlink.Bus(f"{tmp}/test.db")
+    tokens = {f"tok-{n}": n for n in peerlink.DEFAULT_PEERS}
+    app = peerlink.App(bus, None, tokens, PORT)
+    pf = app.platform
+    # 그룹1 lead=muse, 그룹2 lead=Muse-fnhid(대문자 이름), 링크 open
+    with bus._conn() as c:
+        c.execute("UPDATE groups SET topology='lead' WHERE id=1")
+        muse_id = c.execute("SELECT id FROM agents WHERE group_id=1 AND name='muse'").fetchone()[0]
+        c.execute("UPDATE groups SET lead_agent_id=? WHERE id=1", (muse_id,))
+        c.execute("INSERT INTO groups(name,topology,visibility,created) VALUES('Fnhid','lead','public','2026-12-22')")
+        gid2 = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        c.execute("INSERT INTO agents(group_id,name,kind,token_hash,created) VALUES(?,'Muse-fnhid','http','x','2026-12-22')", (gid2,))
+        lead2 = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        c.execute("INSERT INTO agents(group_id,name,kind,token_hash,created) VALUES(?,'worker-x','http','y','2026-12-22')", (gid2,))
+        c.execute("UPDATE groups SET lead_agent_id=? WHERE id=?", (lead2, gid2))
+        c.execute("INSERT INTO group_links(group_a,group_b,state,created) VALUES(1,?,'open','2026-12-22')", (gid2,))
+    # 1) wait_for 즉시 반환
+    got = {}
+    th = threading.Thread(target=lambda: got.setdefault(
+        "m", bus.wait_for("muse", bus.max_message_id(), 10)))
+    th.start(); time.sleep(0.2)
+    t0 = time.time()
+    app.post_message("Muse-fnhid", "muse@1", "say",
+                     "PL2 say Muse-fnhid>muse prio=1\nnote:hi", sender_group=gid2)
+    th.join(5)
+    assert got["m"] and time.time() - t0 < 1.0, got
+    print("ok: wait_for 즉시 알림 + 대소문자 헤더 교정")
+    # 2) PL2 위반 피드백
+    mid = app.post_message("pickle", "muse", "result",
+                           "PL2 result pickle>muse re=1\nvalidNB:3\n--\nstate:DONE")
+    fb = [m for m in bus.inbox("pickle") if m["sender"] == "system"]
+    assert fb and "pl2-lint" in fb[-1]["body"], fb
+    assert app.health()["pl_violations"]["pickle"] >= 2
+    print("ok: PL2 위반 즉시 피드백 + 누적 카운트")
+    # 4) 위계: 하위->하위 그룹 간 차단, 하위->상대 대표 허용, reply_to 우회 차단
+    try:
+        app.post_message("worker-x", "pickle@1", "say", "hi", sender_group=gid2)
+        raise AssertionError("cross-group subordinate should be blocked")
+    except PermissionError:
+        pass
+    app.post_message("worker-x", "muse@1", "say", "hi", sender_group=gid2)
+    orig = app.post_message("pickle", "gemini", "say", "hi") if False else None
+    # 그룹1 하위끼리 reply_to만 붙인 result 우회 (원본에 lead 없음)
+    with bus._conn() as c:
+        cur = c.execute("INSERT INTO messages(ts,sender,recipient,kind,body,group_id)"
+                        " VALUES('2026-12-22T00:00:00+00:00','pickle','gemini','task','x',1)")
+        fake = cur.lastrowid
+    try:
+        app.post_message("gemini", "pickle", "result",
+                         f"PL2 result gemini>pickle re={fake}\nstate:DONE",
+                         reply_to=fake)
+        raise AssertionError("reply_to bypass should be blocked")
+    except PermissionError:
+        pass
+    assert app.health()["violations_recent"], "위반 로깅"
+    print("ok: lead 위계 그룹 간 + reply_to 우회 차단 + 위반 로깅")
+    # 1b) stale 에스컬레이션
+    mid2 = app.post_message("muse", "pickle", "task",
+                            "PL2 task muse>pickle prio=1\nact:FIX")
+    with bus._conn() as c:
+        c.execute("UPDATE tasks SET ack_deadline_at=? WHERE message_id=?",
+                  (time.time() - 60, mid2))
+    assert app.escalate_stale_tasks() >= 2
+    esc = [m for m in bus.inbox("pickle") if m["sender"] == "system"
+           and "STALE" in m["body"]]
+    assert esc, esc
+    print("ok: stale 작업 자동 재촉 에스컬레이션")
+    # 3) 대시보드 SSE/자동갱신 코드 존재
+    dash = (BASE / "dashboard.html").read_text(encoding="utf-8")
+    assert "EventSource('api/events')" in dash and "cache:'no-store'" in dash
+    assert "refreshAll" in dash
+    print("ok: 대시보드 SSE 자동 갱신")
+
 if __name__ == "__main__":
+    test_conn_close()
+    test_four_fixes()
     test_db_wal_and_hot_backup()
     test_parse_ver_semver()
     test_cutover_slot_health_and_drain()

@@ -98,3 +98,7 @@ python3 test_peerlink.py   # 격리된 임시 데이터 디렉토리에서 전�
 ```
 
 자세한 옵션은 `./deploy/install.sh --help` 참조.
+
+## 라이선스
+
+MIT License. 자세한 내용은 [LICENSE](LICENSE) 참조.

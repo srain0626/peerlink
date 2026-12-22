@@ -2,10 +2,20 @@
 """peerlink 자동 무중단 업데이트.
 
 GitHub 최신 릴리즈를 확인하고, 새 버전이면:
-  다운로드 -> sha256 검증 -> 버전 디렉토리 배치 -> 임시 포트 사전 검증
+  다운로드 -> sha256 검증 -> attestation 검증 -> 버전 디렉토리 배치
+  -> 임시 포트 사전 검증
   -> 비활성 슬롯(blue/green) 기동(systemd 소켓 활성화 공유 큐)
   -> health 응답에서 새 버전 확인 -> 구 슬롯 종료
 어느 단계든 실패하면 새 슬롯만 내리고 구 버전이 계속 서비스한다.
+
+공급망 검증: sha256은 같은 릴리즈에서 받아오므로 전송 손상 검사용일
+뿐이다. 자산이 릴리즈 워크플로(.github/workflows/release.yml)에서
+빌드됐다는 보장은 GitHub Artifact Attestation을
+`gh attestation verify`로 확인해 얻는다. 검증 불가·실패 시 자산을
+폐기하고 전환을 중단하는 것이 기본이며(PEERLINK_ATTESTATION=required),
+warn(경고만)·off(생략)로 완화할 수 있다. required/warn에는 gh CLI와
+GitHub API 접근(공개 repo라도 gh 인증 상태에 따라 필요할 수 있음)이
+필요하다.
 
 상태:  <app-dir>/state.json {"version": "v0.1.0", "slot": "a"}
 로그:  <app-dir>/update.log
@@ -32,6 +42,17 @@ DATA_DIR = Path(os.environ.get("PEERLINK_HOME", HOME / "peerlink"))
 REPO = os.environ.get("PEERLINK_REPO", "srain0626/peerlink")
 PORT = int(os.environ.get("PEERLINK_PORT", "8765"))
 PREFLIGHT_PORT = int(os.environ.get("PEERLINK_PREFLIGHT_PORT", "18766"))
+# required(기본): 검증 실패·불가 시 자산 폐기·전환 중단.
+# warn: 실패해도 경고만 남기고 진행. off: 검증 생략.
+ATTESTATION_MODE = os.environ.get(
+    "PEERLINK_ATTESTATION", "required").strip().lower()
+GH_BIN = os.environ.get("PEERLINK_GH_BIN", "gh")
+# attestation을 만든 워크플로까지 고정한다. 같은 repo의 다른
+# 워크플로가 서명한 자산은 거부된다.
+SIGNER_WORKFLOW = f"{REPO}/.github/workflows/release.yml"
+# 검증 통과 후 배치된 버전 디렉토리에 남기는 표식. 표식 없는 기존
+# 디렉토리(검증 도입 전 배치분)는 재사용하지 않고 다시 받아 검증한다.
+ATTESTED_MARKER = ".attestation-verified"
 
 
 def log(msg):
@@ -94,11 +115,65 @@ def latest_release():
     return tag, assets[tar_name], assets[tar_name + ".sha256"]
 
 
+def verify_attestation(tar_path, runner=None):
+    """tarball의 GitHub Artifact Attestation을 검증한다.
+
+    required(기본)에서는 gh 부재·시간 초과·검증 실패 모두 예외로
+    올려 호출자가 자산을 폐기하고 전환을 중단하게 한다. warn에서는
+    경고만 남기고, off에서는 검증을 생략한다. 알 수 없는 모드 값은
+    오타로 검증이 꺼지는 것을 막기 위해 예외로 처리한다.
+    실제로 검증에 통과했을 때만 True를 반환한다."""
+    mode = ATTESTATION_MODE
+    if mode == "off":
+        log("경고: PEERLINK_ATTESTATION=off, attestation 검증 생략")
+        return False
+    if mode not in ("required", "warn"):
+        raise RuntimeError(
+            f"PEERLINK_ATTESTATION 값 오류: {mode!r} "
+            "(required|warn|off 중 하나여야 함)")
+    cmd = [GH_BIN, "attestation", "verify", str(tar_path),
+           "--repo", REPO,
+           "--signer-workflow", SIGNER_WORKFLOW,
+           "--deny-self-hosted-runners"]
+    run = runner or subprocess.run
+    try:
+        r = run(cmd, capture_output=True, text=True, timeout=60,
+                env=dict(os.environ, GH_NO_UPDATE_NOTIFIER="1"))
+    except FileNotFoundError:
+        err = f"gh CLI를 찾을 수 없음({GH_BIN}): attestation 검증 불가"
+        if mode == "required":
+            raise RuntimeError(err)
+        log(f"경고: {err}, warn 모드라 진행")
+        return False
+    except subprocess.TimeoutExpired:
+        err = "attestation 검증 시간 초과(60s)"
+        if mode == "required":
+            raise RuntimeError(err)
+        log(f"경고: {err}, warn 모드라 진행")
+        return False
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip()[-500:]
+        err = f"attestation 검증 실패: {detail}"
+        if mode == "required":
+            raise RuntimeError(err)
+        log(f"경고: {err}, warn 모드라 진행")
+        return False
+    log(f"attestation 검증 통과: {tar_path.name} "
+        f"(repo={REPO}, signer={SIGNER_WORKFLOW})")
+    return True
+
+
 def download_and_stage(tag, tar_url, sha_url):
-    """체크섬 검증 후 versions/<tag>에 배치. 이미 있으면 재사용."""
+    """체크섬·attestation 검증 후 versions/<tag>에 배치.
+
+    이미 배치돼 있고 검증 표식이 있으면 재사용한다. 검증 실패 시
+    예외를 올려 자산(임시 디렉토리)을 폐기하고, 기존 슬롯과
+    state.json은 건드리지 않는다."""
     dest = APP_DIR / "versions" / tag
     if (dest / "peerlink.py").exists() and \
-            (dest / "VERSION").read_text().strip() == tag.lstrip("v"):
+            (dest / "VERSION").read_text().strip() == tag.lstrip("v") and \
+            (ATTESTATION_MODE != "required"
+             or (dest / ATTESTED_MARKER).exists()):
         return dest
     with tempfile.TemporaryDirectory(prefix="peerlink-update-") as td:
         td = Path(td)
@@ -108,6 +183,9 @@ def download_and_stage(tag, tar_url, sha_url):
         actual = hashlib.sha256(tar_path.read_bytes()).hexdigest()
         if actual != expected:
             raise RuntimeError(f"체크섬 불일치: expected {expected} got {actual}")
+        # 체크섬은 같은 릴리즈에서 오므로 자산 교체 공격을 막지 못한다.
+        # 압축을 풀기 전에 attestation으로 출처를 확정한다.
+        attested = verify_attestation(tar_path)
         with tarfile.open(tar_path) as tf:
             for m in tf.getmembers():
                 if m.name.startswith("/") or ".." in Path(m.name).parts:
@@ -123,6 +201,10 @@ def download_and_stage(tag, tar_url, sha_url):
         if staging.exists():
             shutil.rmtree(staging)
         shutil.move(str(src), str(staging))
+        if attested:
+            (staging / ATTESTED_MARKER).write_text(
+                f"sha256={actual}\nrepo={REPO}\n"
+                f"signer={SIGNER_WORKFLOW}\n")
         if dest.exists():
             shutil.rmtree(dest)
         staging.rename(dest)

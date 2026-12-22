@@ -60,6 +60,8 @@ if [ ! -f "$APP_DIR/peerlink.env" ]; then
     echo "PEERLINK_HOME=$DATA_DIR"
     [ -n "$PUBLIC_URL" ] && echo "PEERLINK_PUBLIC_URL=$PUBLIC_URL"
     echo "PEERLINK_REPO=$REPO"
+    echo "# 릴리즈 attestation 검증: required(기본, 실패 시 업데이트 중단)|warn|off"
+    echo "#PEERLINK_ATTESTATION=required"
   } > "$APP_DIR/peerlink.env"
   chmod 600 "$APP_DIR/peerlink.env"
 fi

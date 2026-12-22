@@ -72,6 +72,9 @@ python3 test_peerlink.py   # 격리된 임시 데이터 디렉토리에서 전�
 3. GitHub Actions가 테스트를 돌리고, 통과하면
    `peerlink-v0.2.0.tar.gz`와 sha256 체크섬을 릴리즈 자산으로 올린다.
    태그와 `VERSION`이 다르면 워크플로가 실패한다.
+4. tarball에는 GitHub Artifact Attestation(빌드 출처 증명)이 함께
+   생성된다. 업데이터가 이를 검증하므로, 릴리즈 자산을 교체하는
+   공격은 체크섬을 맞춰도 거부된다.
 
 ## 배포와 자동 무중단 업데이트
 
@@ -81,11 +84,16 @@ python3 test_peerlink.py   # 격리된 임시 데이터 디렉토리에서 전�
   systemd 소켓 활성화로 두 슬롯이 같은 리스닝 소켓·accept 큐를
   공유한다. 구 슬롯이 내려가도 큐의 연결이 리셋되지 않는다.
 - `peerlink-update.timer`: 5분마다 최신 릴리즈를 확인한다.
-- `peerlink-update.py`: 새 릴리즈를 받아 체크섬을 검증하고,
-  버전 디렉토리에 배치한 뒤, 임시 포트에서 사전 검증(health의
-  version 확인)하고, 비활성 슬롯으로 기동해 health 응답에서 새
-  버전을 확인한 뒤에야 구 슬롯을 내린다. 어느 단계든 실패하면
-  새 슬롯만 종료하고 구 버전이 계속 서비스한다(자동 롤백).
+- `peerlink-update.py`: 새 릴리즈를 받아 체크섬(전송 손상 검사)과
+  attestation(자산 출처 검증, `gh attestation verify`로 서명
+  워크플로까지 고정)을 검증하고, 버전 디렉토리에 배치한 뒤, 임시
+  포트에서 사전 검증(health의 version 확인)하고, 비활성 슬롯으로
+  기동해 health 응답에서 새 버전을 확인한 뒤에야 구 슬롯을 내린다.
+  어느 단계든 실패하면 새 슬롯만 종료하고 구 버전이 계속
+  서비스한다(자동 롤백). attestation 검증이 불가하거나 실패하면
+  자산을 폐기하고 전환을 중단하는 것이 기본이며,
+  `~/peerlink-app/peerlink.env`의 `PEERLINK_ATTESTATION=warn|off`로
+  완화할 수 있다. 검증에는 gh CLI와 그 인증 상태가 필요하다.
 - 데이터(DB·토큰)는 `PEERLINK_HOME`에 있어 버전 디렉토리와
   분리된다. 현재 버전은 `GET /health`의 `version` 필드와
   `~/peerlink-app/state.json`, 로그는 `~/peerlink-app/update.log`.

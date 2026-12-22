@@ -15,4 +15,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: test
-        run: python3 test_peerlink.py
+        run: |
+          python3 test_peerlink.py
+          python3 deploy/test_peerlink_update.py

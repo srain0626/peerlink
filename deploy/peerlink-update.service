@@ -4,4 +4,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# PEERLINK_REPO·PEERLINK_ATTESTATION 등 업데이터 설정을 여기서 읽는다.
+EnvironmentFile=-%h/peerlink-app/peerlink.env
 ExecStart=/usr/bin/python3 %h/peerlink-app/peerlink-update.py

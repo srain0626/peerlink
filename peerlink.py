@@ -243,6 +243,10 @@ class Bus:
         # health 1회당 연결 31개 잔류). 여기서 확실히 닫는다.
         c = sqlite3.connect(self.db_path, timeout=30)
         c.row_factory = sqlite3.Row
+        # blue/green 두 슬롯이 같은 DB를 동시에 쓰는 전환 구간 대비:
+        # WAL + busy_timeout으로 쓰기 경합 시 즉시 실패하지 않고 대기한다.
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=30000")
         c.execute("PRAGMA cache_size=-256")  # 연결당 페이지 캐시 256KiB 상한
         try:
             yield c

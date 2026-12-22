@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -129,6 +130,28 @@ def download_and_stage(tag, tar_url, sha_url):
     return dest
 
 
+def hot_backup(src_db, dest):
+    """sqlite3 backup API 온라인 핫 백업. WAL의 -wal 내용까지 포함된다.
+    실패하면 예외를 올려 전환을 중단시킨다."""
+    src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=30)
+    try:
+        dst = sqlite3.connect(str(dest))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    # 백업본 무결성 확인
+    chk = sqlite3.connect(f"file:{dest}?mode=ro", uri=True)
+    try:
+        row = chk.execute("PRAGMA integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            raise RuntimeError(f"백업 무결성 검사 실패: {row}")
+    finally:
+        chk.close()
+
+
 def preflight(version_dir, tag):
     """임시 포트 + DB 사본으로 새 코드를 먼저 띄워 health/version 확인.
     운영 DB에는 손대지 않는다."""
@@ -136,7 +159,7 @@ def preflight(version_dir, tag):
         db_copy = Path(td) / "preflight.db"
         src_db = DATA_DIR / "peerlink.db"
         if src_db.exists():
-            shutil.copy2(src_db, db_copy)
+            hot_backup(src_db, db_copy)
         env = dict(os.environ, PEERLINK_HOME=str(DATA_DIR))
         proc = subprocess.Popen(
             [sys.executable, str(version_dir / "peerlink.py"),
@@ -189,6 +212,19 @@ def cutover(tag, version_dir):
     new_slot = "b" if old_slot == "a" else "a"
     env_file = APP_DIR / f"slot-{new_slot}.env"
     env_file.write_text(f"PEERLINK_VERSION_DIR={version_dir}\n")
+    # 전환 직전 핫 백업. 실패하면 새 슬롯을 띄우지 않고 중단한다.
+    src_db = DATA_DIR / "peerlink.db"
+    if src_db.exists():
+        backup_dir = APP_DIR / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = backup_dir / f"peerlink-{cur.get('version','unknown')}-{stamp}.db"
+        hot_backup(src_db, backup_path)
+        log(f"전환 전 핫 백업 완료: {backup_path.name}")
+        # 최근 5개만 유지
+        backups = sorted(backup_dir.glob("peerlink-*.db"))
+        for old in backups[:-5]:
+            old.unlink(missing_ok=True)
     log(f"cutover {cur.get('version')}({old_slot}) -> {tag}({new_slot})")
     r = systemctl("start", f"peerlink-{new_slot}.service")
     if r.returncode != 0:

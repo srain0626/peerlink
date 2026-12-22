@@ -727,7 +727,52 @@ def test_pl2_protocol():
     finally:
         stop(proc)
 
+def test_db_wal_and_hot_backup():
+    """A 묶음: WAL+busy_timeout, 두 연결 동시 쓰기, 핫 백업 무결성."""
+    import importlib.util, sqlite3, tempfile, threading
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    spec = importlib.util.spec_from_file_location(
+        "peerlink_update", Path(__file__).parent / "deploy" / "peerlink-update.py")
+    upd = importlib.util.module_from_spec(spec); spec.loader.exec_module(upd)
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "t.db"
+        bus = peerlink.Bus(db) if hasattr(peerlink, "Bus") else None
+        # Bus 클래스명이 다르면 _conn 보유 클래스를 찾는다
+        if bus is None:
+            for name in dir(peerlink):
+                obj = getattr(peerlink, name)
+                if isinstance(obj, type) and hasattr(obj, "_conn"):
+                    bus = obj(db); break
+        with bus._conn() as c:
+            mode = c.execute("PRAGMA journal_mode").fetchone()[0]
+            bt = c.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert mode.lower() == "wal", mode
+        assert bt == 30000, bt
+        # 두 연결 동시 쓰기 경합
+        errors = []
+        def writer(n):
+            try:
+                for i in range(30):
+                    with bus._conn() as c:
+                        c.execute("INSERT INTO messages(sender,recipient,kind,body,ts)"
+                                  " VALUES(?,?,?,?,?)", (f"w{n}", "muse", "say", f"m{i}", 0))
+            except Exception as e:
+                errors.append(e)
+        ts = [threading.Thread(target=writer, args=(n,)) for n in range(2)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        assert not errors, errors
+        backup = Path(td) / "backup.db"
+        upd.hot_backup(db, backup)
+        chk = sqlite3.connect(str(backup))
+        cnt = chk.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        chk.close()
+        assert cnt >= 60, cnt
+    print("ok: DB WAL + 동시 쓰기 + 핫 백업")
+
+
 if __name__ == "__main__":
+    test_db_wal_and_hot_backup()
     test_pl2_protocol()
     test_add_agent()
     test_task_queue()

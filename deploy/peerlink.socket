@@ -1,0 +1,9 @@
+[Unit]
+Description=peerlink listening socket (shared by blue/green slots)
+
+[Socket]
+ListenStream=127.0.0.1:8765
+ReusePort=true
+
+[Install]
+WantedBy=sockets.target

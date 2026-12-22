@@ -1,0 +1,42 @@
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: version matches tag
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(cat VERSION)"
+          if [ "$tag" != "$ver" ]; then
+            echo "tag v$tag != VERSION $ver" >&2; exit 1
+          fi
+      - name: test
+        run: python3 test_peerlink.py
+      - name: package
+        run: |
+          name="peerlink-${GITHUB_REF_NAME}"
+          mkdir -p "dist/$name"
+          cp peerlink.py test_peerlink.py dashboard.html CONNECT.md \
+             PROTOCOL.md README.md VERSION acp_adapter.py \
+             qwen_bridge_pc.py mock_acp.py notion_digest.py "dist/$name/"
+          cp -r deploy "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ls -la dist
+      - name: publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/peerlink-${GITHUB_REF_NAME}.tar.gz" \
+            "dist/peerlink-${GITHUB_REF_NAME}.tar.gz.sha256" \
+            --title "$GITHUB_REF_NAME" --generate-notes

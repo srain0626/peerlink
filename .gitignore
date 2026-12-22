@@ -1,0 +1,14 @@
+# 비밀·운영 데이터 — 절대 커밋 금지
+token*.txt
+invite*.txt
+*.db
+*.db-*
+*.bak-*
+qwen-api-key
+server-url.txt
+ssh-host.txt
+digest*.md
+*-prompt.md
+__pycache__/
+*.pyc
+.venv/

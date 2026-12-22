@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""peerlink 테스트: 웹 피어 모드(로그인 없음) 양방향·토큰 분리·웹 엔드포인트,
+그리고 ACP 브리지 모드(mock) 디렉티브까지 검증한다."""
+import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+PORT = 18765
+TEST_HOME = Path(tempfile.mkdtemp(prefix="peerlink-home-"))
+os.environ["PEERLINK_HOME"] = str(TEST_HOME)
+
+def peer_token(peer):
+    return (TEST_HOME / f"token-{peer}.txt").read_text().strip()
+
+def req(method, path, payload=None, token=None, raw=False):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Peerlink-Token"] = token
+    r = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}{path}", method=method,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers=headers)
+    with urllib.request.urlopen(r, timeout=10) as resp:
+        body = resp.read().decode()
+        return body if raw else json.loads(body)
+
+def wait_for(fn, timeout=15, what="condition"):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.3)
+    raise AssertionError(f"timeout waiting for {what}")
+
+def start_server(extra_args, tmp):
+    return subprocess.Popen(
+        [sys.executable, str(BASE / "peerlink.py"), "--port", str(PORT), "serve",
+         "--db", f"{tmp}/test.db"] + extra_args,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+def stop(proc):
+    proc.terminate()
+    try:
+        out, _ = proc.communicate(timeout=5)
+        print("\n".join(out.splitlines()[-6:]))
+    except Exception:
+        proc.kill()
+
+def test_web_peer():
+    tmp = tempfile.mkdtemp(prefix="peerlink-web-")
+    proc = start_server(["--no-acp"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        muse = peer_token("muse")
+        pickle = peer_token("pickle")
+        assert muse != pickle
+        h = req("GET", "/health")
+        assert h["mode"] == "web-peer" and h["pickle_online"] is False
+        print("ok: web-peer up, pickle offline until it connects")
+
+        # Muse -> 피클 ask
+        mid = req("POST", "/say", {"body": "안녕 피클, 동료 채널 열었어",
+                                   "kind": "ask"}, muse)["id"]
+        # 피클이 자기 토큰으로 인박스 확인 (사칭 불가: from은 토큰이 결정)
+        inbox = req("GET", "/inbox?unread=1", token=pickle)["messages"]
+        assert inbox and inbox[-1]["id"] == mid and inbox[-1]["sender"] == "muse"
+        # 피클 -> Muse 답장 + 먼저 질문
+        req("POST", "/say", {"body": "반가워 Muse", "kind": "result",
+                             "reply_to": mid}, pickle)
+        qid = req("POST", "/say", {"body": "지금 내가 도울 일 있어?",
+                                   "kind": "ask"}, pickle)["id"]
+        muse_inbox = req("GET", "/inbox?unread=1&peek=1", token=muse)["messages"]
+        kinds = {(m["id"], m["kind"], m["sender"]) for m in muse_inbox}
+        assert (qid, "ask", "pickle") in kinds, kinds
+        print("ok: bidirectional say/ask/result with per-peer tokens")
+
+        # 피클은 Muse 인박스를 못 본다
+        try:
+            req("GET", "/inbox?peer=muse", token=pickle)
+            raise AssertionError("pickle read muse inbox")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+        # 토큰 없으면 거부
+        try:
+            req("GET", "/messages", token="wrong")
+            raise AssertionError("bad token accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        print("ok: inbox isolation + token auth")
+
+        # 웹/텍스트 엔드포인트 (피클 브라우저용, ?token= 방식)
+        room = req("GET", f"/room?token={pickle}", raw=True)
+        assert "동료 채널" in room and "반가워 Muse" in room
+        ui = req("GET", f"/?token={pickle}", raw=True)
+        assert "peerlink" in ui and "<form" in ui
+        inst = req("GET", f"/instructions?token={pickle}", raw=True)
+        assert "wait" in inst and "say" in inst
+        print("ok: /room /instructions web UI")
+
+        # wait 롱폴: 새 메시지 도착 시 반환
+        import threading
+        result = {}
+        def waiter():
+            result["r"] = req("GET", f"/wait?after={qid}&timeout=10", token=muse)
+        t = threading.Thread(target=waiter); t.start()
+        time.sleep(0.5)
+        req("POST", "/say", {"body": "롱폴 테스트", "kind": "say"}, pickle)
+        t.join(timeout=12)
+        assert result["r"]["messages"] and \
+            result["r"]["messages"][0]["body"] == "롱폴 테스트"
+        print("ok: /wait long-poll")
+
+        # presence: 피클이 접속했으니 online
+        h = req("GET", "/health")
+        assert h["pickle_online"] is True and h["pickle_last_seen"]
+        print("ok: presence")
+    finally:
+        stop(proc)
+
+def test_acp_bridge():
+    tmp = tempfile.mkdtemp(prefix="peerlink-acp-")
+    proc = start_server(
+        ["--acp-cmd", f"{sys.executable} {BASE / 'mock_acp.py'}",
+         "--poll-interval", "0", "--retry-interval", "2"], tmp)
+    try:
+        wait_for(lambda: _health() and req("GET", "/health")["pickle_online"],
+                 what="mock pickle online")
+        muse = peer_token("muse")
+        mid = req("POST", "/say", {"body": "안녕", "kind": "ask"}, muse)["id"]
+        replies = wait_for(
+            lambda: [m for m in req("GET", "/messages?limit=50", token=muse)["messages"]
+                     if m.get("reply_to") == mid] or None, what="acp reply")
+        assert "mock reply" in replies[0]["body"]
+        req("POST", "/say", {"body": "나한테 질문해줘", "kind": "say"}, muse)
+        asks = wait_for(
+            lambda: [m for m in req("GET", "/inbox?unread=1&peek=1", token=muse)["messages"]
+                     if m["kind"] == "ask" and m["sender"] == "pickle"] or None,
+            what="directive ask")
+        assert "도울 일" in asks[0]["body"]
+        print("ok: ACP bridge mode + @@peer directive (optional path)")
+    finally:
+        stop(proc)
+
+def _health():
+    try:
+        return req("GET", "/health")
+    except Exception:
+        return None
+
+
+def test_mcp_oauth():
+    import base64, hashlib, secrets, urllib.parse
+    tmp = tempfile.mkdtemp(prefix="peerlink-mcp-")
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        muse = peer_token("muse")
+        gemini = peer_token("gemini")
+
+        # 디스커버리
+        prm = req("GET", "/.well-known/oauth-protected-resource")
+        assert prm["resource"].endswith("/mcp"), prm
+        asm = req("GET", "/.well-known/oauth-authorization-server")
+        assert asm["code_challenge_methods_supported"] == ["S256"]
+        print("ok: oauth discovery")
+
+        # 인증 없는 MCP는 401
+        try:
+            req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            raise AssertionError("unauthenticated mcp accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        print("ok: mcp requires auth")
+
+        # DCR + 페어링 코드 + PKCE 인가 + 토큰 교환
+        reg = req("POST", "/register",
+                  {"redirect_uris": ["https://gemini.google.com/callback"]})
+        client_id = reg["client_id"]
+        pair = req("POST", "/pair", {}, muse)
+        code = pair["pairing_code"]
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        form = urllib.parse.urlencode({
+            "client_id": client_id,
+            "redirect_uri": "https://gemini.google.com/callback",
+            "response_type": "code", "code_challenge": challenge,
+            "code_challenge_method": "S256", "state": "xyz",
+            "pairing_code": code}).encode()
+        r = urllib.request.Request(f"http://127.0.0.1:{PORT}/authorize",
+                                   data=form, method="POST")
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        try:
+            urllib.request.build_opener(NoRedirect()).open(r, timeout=10)
+            raise AssertionError("authorize did not redirect")
+        except urllib.error.HTTPError as e:
+            assert e.code == 302, e.code
+            loc = e.headers["Location"]
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+        assert qs["state"] == ["xyz"]
+        auth_code = qs["code"][0]
+
+        token_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code", "code": auth_code,
+            "client_id": client_id,
+            "redirect_uri": "https://gemini.google.com/callback",
+            "code_verifier": verifier}).encode()
+        r = urllib.request.Request(f"http://127.0.0.1:{PORT}/token",
+                                   data=token_form, method="POST")
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            tokens = json.loads(resp.read())
+        access = tokens["access_token"]
+        print("ok: DCR + pairing + PKCE token exchange")
+
+        def mcp(method, params=None, token=access, rid=1):
+            headers = {"Content-Type": "application/json",
+                       "Authorization": f"Bearer {token}",
+                       "Accept": "application/json, text/event-stream"}
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/mcp", method="POST",
+                data=json.dumps({"jsonrpc": "2.0", "id": rid,
+                                 "method": method, "params": params or {}}).encode(),
+                headers=headers)
+            with urllib.request.urlopen(r, timeout=15) as resp:
+                return json.loads(resp.read())
+
+        init = mcp("initialize", {"protocolVersion": "2025-06-18",
+                                  "capabilities": {}, "clientInfo": {"name": "test"}})
+        assert init["result"]["serverInfo"]["name"] == "peerlink"
+        tools = mcp("tools/list")["result"]["tools"]
+        names = {t["name"] for t in tools}
+        assert {"peerlink_room", "peerlink_inbox", "peerlink_send",
+                "peerlink_wait", "peerlink_status"} <= names, names
+        sent = mcp("tools/call", {"name": "peerlink_send", "arguments": {
+            "body": "MCP로 보낸 인사", "kind": "say", "to": "muse"}})
+        assert "보냄" in sent["result"]["content"][0]["text"]
+        inbox = req("GET", "/inbox?unread=1&peek=1", token=muse)["messages"]
+        assert any(m["sender"] == "gemini" and "MCP로" in m["body"] for m in inbox)
+        print("ok: MCP initialize/tools/list/tools/call as gemini")
+
+        # Bearer 피어 토큰 폴백 + refresh
+        room = mcp("tools/call", {"name": "peerlink_room", "arguments": {"limit": 5}},
+                   token=gemini)
+        assert "MCP로 보낸 인사" in room["result"]["content"][0]["text"]
+        refresh_form = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": tokens["refresh_token"],
+            "client_id": client_id}).encode()
+        r = urllib.request.Request(f"http://127.0.0.1:{PORT}/token",
+                                   data=refresh_form, method="POST")
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            tokens2 = json.loads(resp.read())
+        assert tokens2["access_token"] != access
+        print("ok: bearer fallback + refresh rotation")
+    finally:
+        stop(proc)
+
+
+
+def test_a2a_adapter():
+    tmp = tempfile.mkdtemp(prefix="peerlink-a2a-")
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        muse = peer_token("muse")
+        gemini = peer_token("gemini")
+
+        card = req("GET", "/.well-known/agent-card.json")
+        assert card["name"] == "peerlink" and card["url"].endswith("/a2a"), card
+        assert "127.0.0.1" not in card["url"] or str(PORT) in card["url"]
+        assert card["capabilities"]["streaming"] is True
+        print("ok: a2a agent card public url + streaming")
+
+        sent = req("POST", "/a2a", {"jsonrpc": "2.0", "id": 1,
+                   "method": "message/send", "params": {"message": {
+                       "role": "user",
+                       "parts": [{"kind": "text", "text": "A2A 라우팅 테스트"}],
+                       "metadata": {"to": "gemini", "kind": "task"}}}}, muse)
+        task = sent["result"]
+        assert task["status"]["state"] == "submitted", task  # assigned, ack 전
+        assert task["metadata"] == {"from": "muse", "to": "gemini", "kind": "task"}
+        inbox = req("GET", "/inbox?unread=1&peek=1", token=gemini)["messages"]
+        assert any("A2A 라우팅" in m["body"] for m in inbox)
+        print("ok: a2a message/send recipient routing")
+
+        got = req("POST", "/a2a", {"jsonrpc": "2.0", "id": 2,
+                  "method": "tasks/get", "params": {"id": task["id"]}}, muse)
+        assert got["result"]["id"] == task["id"]
+        cancelled = req("POST", "/a2a", {"jsonrpc": "2.0", "id": 3,
+                        "method": "tasks/cancel",
+                        "params": {"id": task["id"]}}, muse)
+        assert cancelled["result"]["status"]["state"] == "canceled", cancelled
+        print("ok: a2a tasks/get + cancel state machine")
+
+        bad = req("POST", "/a2a", {"jsonrpc": "2.0", "id": 4,
+                  "method": "message/send", "params": {"message": {
+                      "parts": [{"kind": "text", "text": "x"}],
+                      "metadata": {"to": "nobody"}}}}, muse)
+        assert bad["error"]["code"] == -32602, bad
+        print("ok: a2a bad recipient rejected")
+    finally:
+        stop(proc)
+
+
+
+def test_platform():
+    import http.cookiejar
+    tmp = tempfile.mkdtemp(prefix="peerlink-platform-")
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        def client():
+            cj = http.cookiejar.CookieJar()
+            return urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(cj))
+        def call(op, method, path, payload=None):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}{path}", method=method,
+                data=json.dumps(payload).encode() if payload is not None else None,
+                headers={"Content-Type": "application/json"})
+            try:
+                with op.open(r, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read() or b"{}")
+
+        alice, bob = client(), client()
+        assert call(alice, "POST", "/api/auth/register",
+                    {"username": "alice", "password": "password1"})[0] == 201
+        assert call(alice, "POST", "/api/auth/login",
+                    {"username": "alice", "password": "password1"})[0] == 200
+        assert call(bob, "POST", "/api/auth/register",
+                    {"username": "bob", "password": "password2"})[0] == 201
+        assert call(bob, "POST", "/api/auth/login",
+                    {"username": "bob", "password": "password2"})[0] == 200
+        print("ok: platform register/login (first user owns default group)")
+
+        _, d = call(alice, "GET", "/api/groups")
+        assert any(g["id"] == 1 and g["my_role"] == "owner" for g in d["groups"]), d
+        _, d = call(bob, "POST", "/api/groups",
+                    {"name": "bob팀", "topology": "lead", "visibility": "private"})
+        gid = d["group"]["id"]
+        _, d = call(bob, "POST", f"/api/groups/{gid}/agents", {"name": "lead1"})
+        lead_token, lead_id = d["agent"]["token"], d["agent"]["id"]
+        _, d = call(bob, "POST", f"/api/groups/{gid}/agents", {"name": "worker1"})
+        worker_token = d["agent"]["token"]
+        _, d = call(bob, "POST", f"/api/groups/{gid}/agents", {"name": "worker2"})
+        call(bob, "PATCH", f"/api/groups/{gid}", {"lead_agent_id": lead_id})
+        print("ok: group + agents + lead 지정")
+
+        # lead 구조: worker1 -> worker2 직접 금지, worker1 -> lead1 허용
+        def agent_send(token, to, body="hi"):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/messages", method="POST",
+                data=json.dumps({"to": to, "kind": "say", "body": body}).encode(),
+                headers={"Content-Type": "application/json",
+                         "X-Peerlink-Token": token})
+            try:
+                with urllib.request.urlopen(r, timeout=10) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        assert agent_send(worker_token, "worker2") == 403
+        assert agent_send(worker_token, "lead1") == 201
+        assert agent_send(lead_token, "worker2") == 201
+        print("ok: lead topology (direct blocked, via lead ok)")
+
+        # 초대 + 공개 범위
+        _, d = call(bob, "POST", f"/api/groups/{gid}/invites", {})
+        code = d["code"]
+        status, d = call(alice, "POST", "/api/invites/accept", {"code": code})
+        assert status == 200 and d["group_id"] == gid, d
+        status, _ = call(client(), "GET", f"/api/groups/{gid}")
+        assert status == 403
+        call(bob, "PATCH", f"/api/groups/{gid}", {"visibility": "public"})
+        status, _ = call(client(), "GET", f"/api/groups/{gid}")
+        assert status == 200
+        print("ok: invite accept + visibility private/public")
+
+        # 에이전트 삭제: 일반 멤버 거부, owner 허용, 토큰 폐기
+        _, d = call(bob, "GET", f"/api/groups/{gid}")
+        worker1 = next(a for a in d["agents"] if a["name"] == "worker1")
+        assert worker1["can_delete"] is True and not worker1["is_default"], worker1
+        status, _ = call(alice, "DELETE",
+                         f"/api/groups/{gid}/agents/{worker1['id']}")
+        assert status == 403, status
+        status, _ = call(client(), "DELETE",
+                         f"/api/groups/{gid}/agents/{worker1['id']}")
+        assert status == 401, status
+        status, d = call(bob, "DELETE",
+                         f"/api/groups/{gid}/agents/{worker1['id']}")
+        assert status == 200 and d["name"] == "worker1", d
+        _, d = call(bob, "GET", f"/api/groups/{gid}")
+        assert all(a["name"] != "worker1" for a in d["agents"]), d["agents"]
+        assert agent_send(worker_token, "lead1") == 401
+        print("ok: dashboard delete agent (member 403, anon 401, owner ok)")
+
+        # 기본 피어는 삭제 불가, add-agent 피어는 대시보드 삭제로 peers까지 폐기
+        _, d = call(alice, "GET", "/api/groups/1")
+        muse_a = next(a for a in d["agents"] if a["name"] == "muse")
+        assert muse_a["is_default"] and muse_a["can_delete"] is False, muse_a
+        status, _ = call(alice, "DELETE", f"/api/groups/1/agents/{muse_a['id']}")
+        assert status == 400, status
+        r = subprocess.run([sys.executable, str(BASE / "peerlink.py"),
+                            "--server", f"http://127.0.0.1:{PORT}",
+                            "add-agent", "tmpdel", "--kind", "mcp"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr + r.stdout
+        import re as _re2
+        tmp_token = _re2.search(r"PEERLINK_TOKEN=(\S+)", r.stdout).group(1)
+        assert "tmpdel" in req("GET", "/health")["peers"]
+        _, d = call(alice, "GET", "/api/groups/1")
+        tmp_a = next(a for a in d["agents"] if a["name"] == "tmpdel")
+        assert tmp_a["can_delete"] is True, tmp_a
+        status, d = call(alice, "DELETE", f"/api/groups/1/agents/{tmp_a['id']}")
+        assert status == 200 and d["name"] == "tmpdel", d
+        assert "tmpdel" not in req("GET", "/health")["peers"]
+        try:
+            req("GET", "/messages", token=tmp_token)
+            raise AssertionError("deleted agent token accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        print("ok: default peer delete rejected, peer registry revoked via API")
+
+        # 그룹 링크
+        _, d = call(alice, "POST", "/api/groups/1/links",
+                    {"other_group_id": gid})
+        link_id = d["link"]["id"]
+        assert d["link"]["state"] == "pending"
+        status, d = call(bob, "POST", f"/api/links/{link_id}/approve", {})
+        assert status == 200 and d["link"]["state"] == "open", d
+        print("ok: group link request/approve")
+    finally:
+        stop(proc)
+
+
+
+def test_compat_apis():
+    import threading
+    tmp = tempfile.mkdtemp(prefix="peerlink-compat-")
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        tokens = {p: (TEST_HOME / f"token-{p}.txt").read_text().strip()
+                  for p in ("muse", "pickle")}
+
+        def call(path, payload, token, header="Authorization"):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}{path}", method="POST",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json",
+                         header: f"Bearer {token}" if header == "Authorization" else token})
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return json.loads(resp.read())
+
+        def reply_later(text):
+            def run():
+                time.sleep(1)
+                call("/messages", {"to": "muse", "kind": "result", "body": text},
+                     tokens["pickle"])
+            threading.Thread(target=run, daemon=True).start()
+
+        reply_later("openai 호환 답")
+        d = call("/v1/chat/completions",
+                 {"model": "pickle", "peerlink_timeout": 20,
+                  "messages": [{"role": "user", "content": "안녕"}]},
+                 tokens["muse"])
+        assert d["choices"][0]["message"]["content"] == "openai 호환 답", d
+        print("ok: OpenAI chat/completions compat")
+
+        reply_later("claude 호환 답")
+        d = call("/v1/messages",
+                 {"model": "pickle", "max_tokens": 100, "peerlink_timeout": 20,
+                  "messages": [{"role": "user", "content": "안녕"}]},
+                 tokens["muse"], header="x-api-key")
+        assert d["content"][0]["text"] == "claude 호환 답", d
+        print("ok: Claude messages compat")
+
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/v1/models",
+            headers={"Authorization": f"Bearer {tokens['muse']}"})
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            d = json.loads(resp.read())
+        assert {m["id"] for m in d["data"]} >= {"muse", "pickle", "gemini", "qwen"}, d
+        print("ok: /v1/models")
+    finally:
+        stop(proc)
+
+
+def test_task_queue():
+    tmp = tempfile.mkdtemp(prefix="peerlink-tasks-")
+    proc = start_server(["--no-acp"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        muse = peer_token("muse")
+        pickle = peer_token("pickle")
+        gemini = peer_token("gemini")
+
+        mid = req("POST", "/say", {"body": "일 해줘", "kind": "task",
+                                   "to": "pickle"}, muse)["id"]
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 1, h["tasks"]
+        assert h["tasks"]["pickle"]["assigned_count"] == 1
+        assert h["tasks"]["pickle"]["oldest_message_id"] == mid
+        assert h["pickle_busy"] is False
+
+        # 다른 피어는 lease 살아 있는 작업을 못 가져간다
+        try:
+            req("POST", "/tasks/claim", {"message_id": mid}, gemini)
+            raise AssertionError("gemini claimed pickle task")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+
+        # ack는 claim(working)일 뿐, 원본을 닫지 않는다
+        req("POST", "/say", {"body": "ack", "kind": "ack", "to": "muse",
+                             "reply_to": mid}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["working_count"] == 1, h["tasks"]
+        assert h["pickle_busy"] is True
+        msgs = req("GET", "/messages?limit=10", token=muse)["messages"]
+        orig = next(m for m in msgs if m["id"] == mid)
+        assert orig["status"] == "open", orig
+
+        # heartbeat로 lease 연장
+        t = req("POST", "/tasks/heartbeat",
+                {"message_id": mid, "lease_seconds": 60}, pickle)["task"]
+        assert t["state"] == "working" and t["lease_expires_at"] > time.time()
+        tasks = req("GET", "/tasks", token=pickle)["tasks"]
+        assert tasks and tasks[0]["message_id"] == mid and "lease_token" not in tasks[0]
+
+        # result만 완료시킨다
+        req("POST", "/say", {"body": "done", "kind": "result", "to": "muse",
+                             "reply_to": mid}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 0, h["tasks"]
+        assert h["pickle_busy"] is False
+        msgs = req("GET", "/messages?limit=10", token=muse)["messages"]
+        assert next(m for m in msgs if m["id"] == mid)["status"] == "answered"
+        print("ok: task table claim/lease/heartbeat, ack does not close")
+    finally:
+        stop(proc)
+
+
+
+def test_add_agent():
+    import re as _re
+    tmp = tempfile.mkdtemp(prefix="peerlink-addagent-")
+    def cli(*a):
+        return subprocess.run([sys.executable, str(BASE / "peerlink.py"),
+                               "--server", f"http://127.0.0.1:{PORT}", *a],
+                              capture_output=True, text=True)
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        muse = peer_token("muse")
+        r = cli("add-agent", "antigravity", "--kind", "mcp")
+        assert r.returncode == 0, r.stderr + r.stdout
+        assert "serverUrl" in r.stdout and "/mcp" in r.stdout
+        token = _re.search(r"PEERLINK_TOKEN=(\S+)", r.stdout).group(1)
+        # 중복·형식 오류 거부
+        assert cli("add-agent", "antigravity").returncode != 0
+        assert cli("add-agent", "Bad_Name").returncode != 0
+        assert cli("add-agent", "muse").returncode != 0
+        h = req("GET", "/health")
+        assert "antigravity" in h["peers"] and "antigravity" in h["tasks"]
+        assert "unread_for_antigravity" in h
+        # 왕복: muse -> antigravity task, 인박스, result 회신
+        mid = req("POST", "/messages", {"to": "antigravity", "kind": "task",
+                                        "body": "PL1 task muse>antigravity\nact:VER"},
+                  muse)["id"]
+        inbox = req("GET", "/inbox?unread=1", token=token)["messages"]
+        assert inbox and inbox[-1]["id"] == mid
+        req("POST", "/messages", {"to": "muse", "kind": "result",
+                                   "body": "PL1 result antigravity>muse\nstate:DONE",
+                                   "reply_to": mid}, token)
+        h = req("GET", "/health")
+        assert h["tasks"]["antigravity"]["open_count"] == 0, h["tasks"]
+        # MCP enum 동적 반영
+        headers = {"Content-Type": "application/json",
+                   "Authorization": f"Bearer {token}",
+                   "Accept": "application/json, text/event-stream"}
+        rq = urllib.request.Request(f"http://127.0.0.1:{PORT}/mcp", method="POST",
+            data=json.dumps({"jsonrpc": "2.0", "id": 1,
+                             "method": "tools/list"}).encode(), headers=headers)
+        with urllib.request.urlopen(rq, timeout=10) as resp:
+            tools = json.loads(resp.read())["result"]["tools"]
+        send = next(t for t in tools if t["name"] == "peerlink_send")
+        assert "antigravity" in send["inputSchema"]["properties"]["to"]["enum"]
+        print("ok: add-agent register/token/roundtrip/mcp-enum, dup rejected")
+    finally:
+        stop(proc)
+    # 재시작 후 유지
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server restart")
+        assert "antigravity" in req("GET", "/health")["peers"]
+        assert req("GET", "/inbox?unread=1", token=token) is not None
+        r = cli("remove-agent", "antigravity")
+        assert r.returncode == 0, r.stderr + r.stdout
+        assert "antigravity" not in req("GET", "/health")["peers"]
+        try:
+            req("GET", "/messages", token=token)
+            raise AssertionError("removed token accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        print("ok: add-agent persists across restart, remove revokes token")
+    finally:
+        stop(proc)
+
+def test_pl2_protocol():
+    tmp = tempfile.mkdtemp(prefix="peerlink-pl2-")
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        muse = peer_token("muse")
+        pickle = peer_token("pickle")
+        gemini = peer_token("gemini")
+        h = req("GET", "/health")
+        assert h["protocol"]["version"] == 2 and "progress" in h["protocol"]["kinds"], h["protocol"]
+
+        # PL2 task (prio 저장) -> ack(re) -> progress(lease 갱신, 안 닫힘)
+        #   -> PARTIAL result(안 닫힘) -> result(닫힘)
+        mid = req("POST", "/messages", {"to": "pickle", "kind": "task",
+                  "body": "PL2 task muse>pickle prio=1\nact:VER\nnote:pl2 왕복"}, muse)["id"]
+        msgs = req("GET", "/messages?limit=10", token=muse)["messages"]
+        m0 = next(m for m in msgs if m["id"] == mid)
+        assert m0["prio"] == 1 and m0["protocol"] == "PL2", m0
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["tasks"][0]["prio"] == 1, h["tasks"]
+        req("POST", "/messages", {"to": "muse", "kind": "ack",
+            "body": f"PL2 ack pickle>muse re={mid}\nstate:WIP"}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["working_count"] == 1
+        lease1 = h["tasks"]["pickle"]["tasks"][0]["lease_expires_at"]
+        time.sleep(1.1)
+        req("POST", "/messages", {"to": "muse", "kind": "progress",
+            "body": f"PL2 progress pickle>muse re={mid}\npct:60 eta:10m\nstate:WIP"}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 1, h["tasks"]
+        assert h["tasks"]["pickle"]["tasks"][0]["lease_expires_at"] > lease1
+        req("POST", "/messages", {"to": "muse", "kind": "result",
+            "body": f"PL2 result pickle>muse re={mid}\nstate:PARTIAL\n"
+                    "@@json {\"passed\": 3, \"total\": 5}"}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 1, "PARTIAL이 작업을 닫음"
+        msgs = req("GET", "/messages?limit=10", token=muse)["messages"]
+        partial = next(m for m in msgs if m["kind"] == "result")
+        assert json.loads(partial["meta"])["pl"]["json"] == {"passed": 3, "total": 5}, partial
+        assert partial["re"] == mid and partial["reply_to"] == mid
+        req("POST", "/messages", {"to": "muse", "kind": "result",
+            "body": f"PL2 result pickle>muse re={mid}\nstate:DONE\nev:test PASS"}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 0, h["tasks"]
+        print("ok: PL2 task->ack->progress->PARTIAL->result, prio/re/json 저장")
+
+        # prio=0은 muse만: pickle이 보내면 1로 강등 + 경고 저장
+        wid = req("POST", "/messages", {"to": "muse", "kind": "say",
+                  "body": "PL2 say pickle>muse prio=0\nans:urgent?"}, pickle)["id"]
+        msgs = req("GET", "/messages?limit=10", token=muse)["messages"]
+        wm = next(m for m in msgs if m["id"] == wid)
+        assert wm["prio"] == 1, wm
+        assert json.loads(wm["meta"])["pl_warnings"], wm
+        # re 없는 PL2 ack는 경고만 (단계적 strict, 거부 안 함)
+        req("POST", "/messages", {"to": "muse", "kind": "ack",
+            "body": "PL2 ack pickle>muse\nstate:WIP"}, pickle)
+        msgs = req("GET", "/messages?limit=10", token=muse)["messages"]
+        assert any("re=" in w for w in
+                   json.loads(msgs[-1]["meta"]).get("pl_warnings", [])), msgs[-1]
+        print("ok: prio=0 강등+경고, re 누락 경고 (단계적 strict)")
+
+        # limit/cap health 노출
+        req("POST", "/messages", {"to": "muse", "kind": "limit",
+            "body": "PL2 limit pickle>muse\nlimit:low reset:04:00"}, pickle)
+        req("POST", "/messages", {"to": "muse", "kind": "cap",
+            "body": "PL2 cap gemini>muse\ncap:web,review wip:2\nstate:RDY"}, gemini)
+        h = req("GET", "/health")
+        assert h["limits"]["pickle"]["fields"]["limit"] == "low", h["limits"]
+        assert h["pickle_limit"]["fields"]["reset"] == "04:00"
+        assert h["caps"]["gemini"]["fields"]["cap"] == "web,review", h["caps"]
+        print("ok: limit/cap health 노출")
+
+        # handoff: pickle -> gemini 재배정, cancel: muse 취소
+        mid2 = req("POST", "/messages", {"to": "pickle", "kind": "task",
+                   "body": "PL2 task muse>pickle prio=2\nact:FIX"}, muse)["id"]
+        req("POST", "/messages", {"to": "gemini", "kind": "handoff",
+            "body": f"PL2 handoff pickle>gemini re={mid2} prio=1\nstate:WIP pct:40\nnext:gemini:VER"}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 0, h["tasks"]
+        assert h["tasks"]["gemini"]["assigned_count"] == 1, h["tasks"]
+        assert h["tasks"]["gemini"]["tasks"][0]["prio"] == 1
+        req("POST", "/messages", {"to": "gemini", "kind": "cancel",
+            "body": f"PL2 cancel muse>gemini re={mid2}\ncause:방향변경\nstate:CANCELLED"}, muse)
+        h = req("GET", "/health")
+        assert h["tasks"]["gemini"]["open_count"] == 0, h["tasks"]
+        print("ok: handoff 재배정 + cancel")
+
+        # PL1 하위호환: PL1 task/result 왕복
+        mid3 = req("POST", "/messages", {"to": "pickle", "kind": "say",
+                   "body": "PL1 task muse>pickle\nact:VER"}, muse)["id"]
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 1, h["tasks"]
+        req("POST", "/messages", {"to": "muse", "kind": "result",
+            "body": "PL1 result pickle>muse\nstate:DONE", "reply_to": mid3}, pickle)
+        h = req("GET", "/health")
+        assert h["tasks"]["pickle"]["open_count"] == 0, h["tasks"]
+        msgs = req("GET", "/messages?limit=20", token=muse)["messages"]
+        assert next(m for m in msgs if m["id"] == mid3)["protocol"] == "PL1"
+        print("ok: PL1 하위호환")
+
+        # MCP 스키마: kind enum 확장 + prio/re
+        headers = {"Content-Type": "application/json",
+                   "Authorization": f"Bearer {gemini}",
+                   "Accept": "application/json, text/event-stream"}
+        rq = urllib.request.Request(f"http://127.0.0.1:{PORT}/mcp", method="POST",
+            data=json.dumps({"jsonrpc": "2.0", "id": 1,
+                             "method": "tools/list"}).encode(), headers=headers)
+        with urllib.request.urlopen(rq, timeout=10) as resp:
+            tools = json.loads(resp.read())["result"]["tools"]
+        send = next(t for t in tools if t["name"] == "peerlink_send")
+        props = send["inputSchema"]["properties"]
+        assert {"progress", "cancel", "handoff", "limit", "cap"} <= set(props["kind"]["enum"]), props
+        assert "prio" in props and "re" in props, props
+        print("ok: MCP peerlink_send PL2 스키마")
+    finally:
+        stop(proc)
+
+if __name__ == "__main__":
+    test_pl2_protocol()
+    test_add_agent()
+    test_task_queue()
+    test_web_peer()
+    test_acp_bridge()
+    test_mcp_oauth()
+    test_a2a_adapter()
+    test_platform()
+    test_compat_apis()
+    print("ALL TESTS PASSED")

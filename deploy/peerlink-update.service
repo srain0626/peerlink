@@ -1,0 +1,7 @@
+[Unit]
+Description=peerlink auto update (GitHub release, zero-downtime)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/peerlink-app/peerlink-update.py

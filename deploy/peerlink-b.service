@@ -1,0 +1,18 @@
+[Unit]
+Description=peerlink server (slot b, blue/green zero-downtime)
+After=network.target peerlink.socket
+Requires=peerlink.socket
+
+[Service]
+Sockets=peerlink.socket
+Type=simple
+EnvironmentFile=%h/peerlink-app/peerlink.env
+EnvironmentFile=%h/peerlink-app/slot-b.env
+ExecStart=/usr/bin/python3 ${PEERLINK_VERSION_DIR}/peerlink.py --port 8765 serve --no-acp --bind 127.0.0.1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+MemoryMax=2G
+
+[Install]
+WantedBy=default.target

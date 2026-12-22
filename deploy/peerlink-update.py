@@ -4,7 +4,8 @@
 GitHub 최신 릴리즈를 확인하고, 새 버전이면:
   다운로드 -> sha256 검증 -> 버전 디렉토리 배치 -> 임시 포트 사전 검증
   -> 비활성 슬롯(blue/green) 기동(systemd 소켓 활성화 공유 큐)
-  -> health 응답에서 새 버전 확인 -> 구 슬롯 종료
+  -> 슬롯 전용 관리 포트로 새 슬롯만 1:1 health 검증
+  -> 구 슬롯 SSE 드레인(신규 차단, 기존 세션 종료 대기 상한) -> 구 슬롯 종료
 어느 단계든 실패하면 새 슬롯만 내리고 구 버전이 계속 서비스한다.
 
 상태:  <app-dir>/state.json {"version": "v0.1.0", "slot": "a"}
@@ -16,6 +17,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +34,16 @@ DATA_DIR = Path(os.environ.get("PEERLINK_HOME", HOME / "peerlink"))
 REPO = os.environ.get("PEERLINK_REPO", "srain0626/peerlink")
 PORT = int(os.environ.get("PEERLINK_PORT", "8765"))
 PREFLIGHT_PORT = int(os.environ.get("PEERLINK_PREFLIGHT_PORT", "18766"))
+# 슬롯별 관리 포트(peerlink.py SLOT_ADMIN_PORTS와 일치해야 한다).
+# 공유 포트 health는 REUSEPORT 분산으로 구 슬롯이 답할 수 있어,
+# 전환 검증·드레인은 이 포트로 슬롯을 1:1로 찌른다.
+SLOT_ADMIN_PORTS = {
+    "a": int(os.environ.get("PEERLINK_ADMIN_PORT_A", "18767")),
+    "b": int(os.environ.get("PEERLINK_ADMIN_PORT_B", "18768")),
+}
+# 구 슬롯 SSE 드레인 대기 상한(초). 상한을 넘으면 남은 세션이 있어도
+# 구 슬롯을 내린다(클라이언트는 새 슬롯으로 재연결한다).
+DRAIN_TIMEOUT = float(os.environ.get("PEERLINK_DRAIN_TIMEOUT", "10"))
 
 
 def log(msg):
@@ -45,8 +57,40 @@ def log(msg):
         pass
 
 
+# semver 2.0.0 정규식. 프리릴리즈(v0.2.0-rc.1)·빌드 메타데이터
+# (v0.2.0+build.5) 태그에서도 죽지 않고 순서 비교가 되게 한다.
+SEMVER_RE = re.compile(
+    r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$")
+
+
 def parse_ver(tag):
-    return tuple(int(x) for x in tag.lstrip("v").split("."))
+    """semver 태그를 비교 가능한 튜플로. 프리릴리즈는 같은 코어의
+    정식 릴리즈보다 낮고, 식별자는 숫자<문자, 숫자는 수치 비교,
+    접두사가 같으면 짧은 쪽이 낮다(semver §11). 빌드 메타데이터는
+    순서에 영향을 주지 않는다. 형식이 틀리면 ValueError."""
+    m = SEMVER_RE.match(str(tag).strip())
+    if not m:
+        raise ValueError(f"semver 형식이 아님: {tag!r}")
+    major, minor, patch = (int(m.group(i)) for i in (1, 2, 3))
+    prerelease = m.group(4)
+    if prerelease is None:
+        return (major, minor, patch, 1, ())
+    idents = tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part)
+        for part in prerelease.split("."))
+    return (major, minor, patch, 0, idents)
+
+
+def _ver_key_or_floor(name):
+    """정리(prune)용: semver가 아닌 디렉토리명은 가장 낮은 값으로
+    취급해 정렬이 죽지 않게 한다."""
+    try:
+        return parse_ver(name)
+    except ValueError:
+        return (-1, -1, -1, 0, ())
 
 
 def state():
@@ -76,6 +120,68 @@ def http_get(url, timeout=5):
 
 def health(port=PORT, timeout=5):
     return json.loads(http_get(f"http://127.0.0.1:{port}/health", timeout))
+
+
+def http_post_json(url, payload, timeout=5):
+    req = urllib.request.Request(
+        url, method="POST", data=json.dumps(payload).encode(),
+        headers={"User-Agent": "peerlink-update",
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def slot_health(slot, timeout=5):
+    """슬롯 전용 관리 포트로 그 슬롯만 직접 찌른다(1:1 검증).
+    공유 포트와 달리 다른 슬롯이 대신 답할 수 없다."""
+    port = SLOT_ADMIN_PORTS[slot]
+    return json.loads(http_get(f"http://127.0.0.1:{port}/health", timeout))
+
+
+def wait_slot_version(slot, tag, timeout=30):
+    """새 슬롯 관리 포트에서 새 버전·슬롯 일치를 확인할 때까지 대기.
+    구 슬롯 응답으로는 절대 성공으로 오판하지 않는다."""
+    want = tag[1:] if tag.startswith("v") else tag
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            h = slot_health(slot, timeout=2)
+            if h.get("ok") and h.get("version") == want \
+                    and h.get("slot") == slot:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.3)
+    return False
+
+
+def drain_slot(slot, timeout=DRAIN_TIMEOUT):
+    """구 슬롯 SSE 드레인: 신규 연결을 막고 기존 세션 종료를 상한까지
+    기다린다. 관리 포트가 없는 구 코드 슬롯이면 경고만 남기고 진행한다
+    (첫 전환에서는 드레인 없이 종료될 수밖에 없다)."""
+    port = SLOT_ADMIN_PORTS[slot]
+    try:
+        result = http_post_json(
+            f"http://127.0.0.1:{port}/drain", {"timeout": timeout},
+            timeout=timeout + 10)
+    except Exception as e:
+        log(f"경고: 구 슬롯 {slot} 드레인 불가({e}), 그대로 종료 진행")
+        return None
+    if result.get("drained"):
+        log(f"구 슬롯 {slot} SSE 드레인 완료")
+    else:
+        log(f"경고: 구 슬롯 {slot} 드레인 상한 {timeout}s 도달, "
+            f"남은 세션 {result.get('remaining')}개 두고 종료")
+    return result
+
+
+def undrain_slot(slot):
+    """구 슬롯 종료에 실패했을 때 드레인을 풀어 신규 SSE를 다시 받게 한다."""
+    port = SLOT_ADMIN_PORTS[slot]
+    try:
+        http_post_json(f"http://127.0.0.1:{port}/undrain", {}, timeout=5)
+    except Exception as e:
+        log(f"경고: 구 슬롯 {slot} undrain 실패: {e}")
 
 
 def systemctl(*args):
@@ -137,7 +243,10 @@ def preflight(version_dir, tag):
         src_db = DATA_DIR / "peerlink.db"
         if src_db.exists():
             shutil.copy2(src_db, db_copy)
-        env = dict(os.environ, PEERLINK_HOME=str(DATA_DIR))
+        # 사전 검증 인스턴스가 슬롯 관리 포트를 잡으면 안 된다.
+        env = dict(os.environ, PEERLINK_HOME=str(DATA_DIR),
+                   PEERLINK_ADMIN_PORT="0")
+        env.pop("PEERLINK_SLOT", None)
         proc = subprocess.Popen(
             [sys.executable, str(version_dir / "peerlink.py"),
              "--port", str(PREFLIGHT_PORT), "serve", "--no-acp",
@@ -165,48 +274,46 @@ def preflight(version_dir, tag):
                 proc.kill()
 
 
-def wait_new_version(tag, timeout=30, need=3):
-    """REUSEPORT 분산 하에서 새 버전 health 응답이 need회 보이면 성공.
-    구 버전 응답이 섞이는 것은 정상(전환 중)."""
-    want = tag.lstrip("v")
-    seen = 0
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if health(timeout=2).get("version") == want:
-                seen += 1
-                if seen >= need:
-                    return True
-        except Exception:
-            pass
-        time.sleep(0.3)
-    return False
-
-
 def cutover(tag, version_dir):
     cur = state()
     old_slot = cur.get("slot", "a")
+    if old_slot not in SLOT_ADMIN_PORTS:
+        old_slot = "a"
     new_slot = "b" if old_slot == "a" else "a"
     env_file = APP_DIR / f"slot-{new_slot}.env"
-    env_file.write_text(f"PEERLINK_VERSION_DIR={version_dir}\n")
+    # 구 유닛(관리 포트 인자 없음)에서도 새 코드가 슬롯·관리 포트를
+    # 알 수 있게 환경 파일에 함께 적는다.
+    env_file.write_text(
+        f"PEERLINK_VERSION_DIR={version_dir}\n"
+        f"PEERLINK_SLOT={new_slot}\n"
+        f"PEERLINK_ADMIN_PORT={SLOT_ADMIN_PORTS[new_slot]}\n")
     log(f"cutover {cur.get('version')}({old_slot}) -> {tag}({new_slot})")
     r = systemctl("start", f"peerlink-{new_slot}.service")
     if r.returncode != 0:
         raise RuntimeError(f"새 슬롯 기동 실패: {r.stderr.strip()}")
     try:
-        if not wait_new_version(tag):
-            raise RuntimeError("새 버전 health 응답을 확인하지 못함")
+        if not wait_slot_version(new_slot, tag):
+            raise RuntimeError(
+                f"새 슬롯 {new_slot} 관리 포트에서 새 버전 health를 "
+                "확인하지 못함")
     except Exception:
         systemctl("stop", f"peerlink-{new_slot}.service")
         log(f"롤백: 새 슬롯 {new_slot} 종료, 구 버전 {cur.get('version')} 유지")
         raise
-    # 새 버전 확인 완료. 구 슬롯을 내린다. 여기서 실패하면 구 슬롯 재기동.
+    # 새 슬롯 1:1 검증 완료. state를 먼저 새 슬롯으로 확정해, 이후
+    # 드레인·종료 중 재부팅해도 reconciler가 새 슬롯만 기동하게 한다.
+    # enable/disable은 reconciler 없는 구 설치의 부팅 폴백으로 유지한다.
+    save_state(tag, new_slot)
+    systemctl("disable", f"peerlink-{old_slot}.service")
+    systemctl("enable", f"peerlink-{new_slot}.service")
+    systemctl("disable", "peerlink.service")
+    # 구 슬롯 SSE 드레인 후 종료. 종료 실패 시 드레인을 풀어 구 슬롯이
+    # 신규 연결을 다시 받게 한다.
+    drain_slot(old_slot)
     r = systemctl("stop", f"peerlink-{old_slot}.service")
     if r.returncode != 0:
         log(f"경고: 구 슬롯 종료 실패: {r.stderr.strip()}")
-    systemctl("disable", f"peerlink-{old_slot}.service")
-    systemctl("enable", f"peerlink-{new_slot}.service")
-    save_state(tag, new_slot)
+        undrain_slot(old_slot)
     # 전환 후 연속 health 확인
     fails = 0
     for _ in range(10):
@@ -226,7 +333,7 @@ def prune_versions(keep):
         return
     dirs = sorted((d for d in versions.iterdir()
                    if d.is_dir() and not d.name.startswith(".")),
-                  key=lambda d: parse_ver(d.name), reverse=True)
+                  key=lambda d: _ver_key_or_floor(d.name), reverse=True)
     for d in dirs[3:]:
         if d.name not in keep:
             shutil.rmtree(d, ignore_errors=True)
@@ -257,10 +364,20 @@ def main():
     else:
         tag, tar_url, sha_url = latest_release()
     log(f"현재 {cur.get('version')} slot={cur.get('slot')}, 최신 {tag}")
-    if not args.force_version and cur.get("version") and \
-            parse_ver(tag) <= parse_ver(cur["version"]):
-        log("이미 최신")
+    try:
+        latest_ver = parse_ver(tag)
+    except ValueError:
+        log(f"최신 태그 {tag}가 semver가 아니라 업데이트를 건너뜀")
         return 0
+    if not args.force_version and cur.get("version"):
+        try:
+            already_latest = latest_ver <= parse_ver(cur["version"])
+        except ValueError:
+            # 현재 버전 표기가 깨졌으면 최신으로 간주하지 않고 진행한다.
+            already_latest = False
+        if already_latest:
+            log("이미 최신")
+            return 0
     if args.check:
         log("새 버전 있음 (check 모드라 적용 안 함)")
         return 0

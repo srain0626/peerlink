@@ -727,7 +727,238 @@ def test_pl2_protocol():
     finally:
         stop(proc)
 
+def _load_deploy_module(name, filename):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        name, BASE / "deploy" / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_parse_ver_semver():
+    upd = _load_deploy_module("peerlink_update", "peerlink-update.py")
+    # semver §11 순서 예시: 프리릴리즈 태그에서 죽지 않고 순서가 맞다.
+    ordered = ["v1.0.0-alpha", "v1.0.0-alpha.1", "v1.0.0-alpha.beta",
+               "v1.0.0-beta", "v1.0.0-beta.2", "v1.0.0-beta.11",
+               "v1.0.0-rc.1", "v1.0.0"]
+    keys = [upd.parse_ver(t) for t in ordered]
+    assert keys == sorted(keys) and len(set(keys)) == len(keys), keys
+    assert upd.parse_ver("v0.2.0-rc.1") < upd.parse_ver("v0.2.0")
+    assert upd.parse_ver("0.2.0") == upd.parse_ver("v0.2.0+build.5")
+    assert upd.parse_ver("v0.10.0") > upd.parse_ver("v0.9.9")
+    for bad in ("v1.0", "v1.0.0.0", "release-1", "v01.0.0", "v1.0.0-"):
+        try:
+            upd.parse_ver(bad)
+            raise AssertionError(f"bad semver accepted: {bad}")
+        except ValueError:
+            pass
+    print("ok: parse_ver semver (prerelease/build metadata)")
+
+
+def test_cutover_slot_health_and_drain():
+    upd = _load_deploy_module("peerlink_update_cutover",
+                              "peerlink-update.py")
+    # 1:1 검증: 구 슬롯이 답한 것처럼 보여도(슬롯/버전 불일치) 실패한다.
+    upd.slot_health = lambda slot, timeout=5: {
+        "ok": True, "version": "0.1.0", "slot": "a"}
+    assert upd.wait_slot_version("b", "v0.2.0", timeout=0.6) is False
+    upd.slot_health = lambda slot, timeout=5: {
+        "ok": True, "version": "0.2.0", "slot": slot}
+    assert upd.wait_slot_version("b", "v0.2.0", timeout=2) is True
+
+    # cutover 순서: 새 슬롯 기동 -> state 확정 -> 구 슬롯 드레인 -> 종료
+    tmp = Path(tempfile.mkdtemp(prefix="peerlink-cutover-"))
+    upd.APP_DIR = tmp
+    upd.state = lambda: {"version": "v0.1.0", "slot": "a"}
+    events = []
+
+    class R:
+        returncode = 0
+        stderr = ""
+    upd.systemctl = lambda *a: (events.append(("systemctl",) + a), R())[1]
+    upd.save_state = lambda v, s: events.append(("save_state", v, s))
+    upd.health = lambda port=8765, timeout=5: {"version": "0.2.0"}
+    # drain_slot은 구 슬롯 관리 포트로 상한을 실어 보낸다.
+    drain_calls = []
+    upd.http_post_json = lambda url, payload, timeout=5: (
+        drain_calls.append((url, payload)),
+        {"drained": True, "remaining": 0})[1]
+    assert upd.drain_slot("a", timeout=3)["drained"] is True
+    assert drain_calls == [("http://127.0.0.1:18767/drain",
+                            {"timeout": 3})], drain_calls
+    upd.drain_slot = lambda s: events.append(("drain", s))
+    upd.cutover("v0.2.0", tmp / "versions" / "v0.2.0")
+    assert events.index(("systemctl", "start", "peerlink-b.service")) \
+        < events.index(("save_state", "v0.2.0", "b")) \
+        < events.index(("drain", "a")) \
+        < events.index(("systemctl", "stop", "peerlink-a.service")), events
+    env = (tmp / "slot-b.env").read_text()
+    assert "PEERLINK_SLOT=b" in env and "PEERLINK_ADMIN_PORT=18768" in env
+    assert ("systemctl", "disable", "peerlink.service") in events
+
+    # 새 슬롯 검증 실패 시 롤백: 새 슬롯만 내리고 드레인/state 없음
+    events.clear()
+    upd.wait_slot_version = lambda slot, tag, timeout=30: False
+    try:
+        upd.cutover("v0.2.0", tmp / "versions" / "v0.2.0")
+        raise AssertionError("cutover should fail")
+    except RuntimeError:
+        pass
+    assert ("systemctl", "stop", "peerlink-b.service") in events
+    assert not any(e[0] in ("drain", "save_state") for e in events), events
+    print("ok: cutover 1:1 slot health, drain before stop, rollback")
+
+
+def test_reconciler():
+    rec = _load_deploy_module("peerlink_reconcile",
+                              "peerlink-reconcile.py")
+    tmp = Path(tempfile.mkdtemp(prefix="peerlink-reconcile-"))
+    (tmp / "versions" / "v0.2.0").mkdir(parents=True)
+    (tmp / "versions" / "v0.2.0" / "peerlink.py").write_text("# stub\n")
+    (tmp / "state.json").write_text(
+        json.dumps({"version": "v0.2.0", "slot": "b"}))
+
+    class R:
+        returncode = 0
+        stderr = ""
+    calls = []
+    # 두 슬롯 모두 enabled/disabled인 부팅이든 reconciler 호출은 같다:
+    # 비활성·레거시는 stop/disable, 활성만 start.
+    rc = rec.reconcile(tmp, run=lambda *a: (calls.append(a), R())[1])
+    assert rc == 0
+    assert ("stop", "peerlink.service") in calls
+    assert ("disable", "peerlink.service") in calls
+    assert ("stop", "peerlink-a.service") in calls
+    assert ("disable", "peerlink-a.service") in calls
+    assert ("start", "peerlink.socket") in calls
+    assert ("start", "peerlink-b.service") in calls
+    assert ("start", "peerlink-a.service") not in calls
+    env = (tmp / "slot-b.env").read_text()
+    assert "PEERLINK_SLOT=b" in env and "versions/v0.2.0" in env
+
+    # state.json이 깨지면 current 심링크가 가리키는 슬롯으로 폴백
+    (tmp / "state.json").write_text("{broken")
+    (tmp / "slot-a.env").write_text(
+        f"PEERLINK_VERSION_DIR={tmp}/versions/v0.2.0\n")
+    (tmp / "slot-b.env").write_text(
+        f"PEERLINK_VERSION_DIR={tmp}/versions/v0.1.0\n")
+    (tmp / "current").symlink_to(tmp / "versions" / "v0.2.0")
+    assert rec.choose_slot(tmp) == "a"
+    print("ok: reconciler starts only active slot, legacy disabled")
+
+
+def test_admin_drain_and_body_limit():
+    import http.client
+    tmp = tempfile.mkdtemp(prefix="peerlink-admin-")
+    env = dict(os.environ, PEERLINK_MAX_BODY_BYTES="1024")
+    procs = []
+    def start(port, admin_port, slot, db):
+        p = subprocess.Popen(
+            [sys.executable, str(BASE / "peerlink.py"), "--port", str(port),
+             "serve", "--no-acp", "--db", db, "--slot", slot,
+             "--admin-port", str(admin_port),
+             "--public-url", f"http://127.0.0.1:{port}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=env)
+        procs.append(p)
+        return p
+    def get_json(port, path, headers=None):
+        r = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                   headers=headers or {})
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    def post_json(port, path, payload, headers=None):
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}", method="POST",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", **(headers or {})})
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, json.loads(resp.read())
+    def open_sse(port, token):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/mcp", headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "text/event-stream"})
+        resp = conn.getresponse()
+        return conn, resp
+    try:
+        start(PORT, 18771, "a", f"{tmp}/a.db")
+        start(PORT + 1, 18772, "b", f"{tmp}/b.db")
+        wait_for(lambda: _health(), what="slot a up")
+        # 슬롯별 관리 포트는 각 슬롯만 답한다(1:1).
+        _, ha = get_json(18771, "/health")
+        _, hb = get_json(18772, "/health")
+        assert ha["slot"] == "a" and hb["slot"] == "b", (ha, hb)
+        assert ha["draining"] is False and hb["draining"] is False
+        muse = peer_token("muse")
+        gemini = peer_token("gemini")
+
+        # 본문 상한: Content-Length 초과와 chunked 초과 모두 413,
+        # 상한 안의 정상 POST는 통과한다.
+        try:
+            post_json(PORT, "/say", {"body": "x" * 2048, "kind": "say"},
+                      {"X-Peerlink-Token": muse})
+            raise AssertionError("oversized POST accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 413, e.code
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+        conn.putrequest("POST", "/say")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("X-Peerlink-Token", muse)
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        chunk = b"x" * 2048
+        conn.send(b"%x\r\n%s\r\n0\r\n\r\n" % (len(chunk), chunk))
+        resp = conn.getresponse()
+        assert resp.status == 413, resp.status
+        resp.read(); conn.close()
+        status, _ = post_json(PORT, "/say", {"body": "작은 본문",
+                                             "kind": "say"},
+                              {"X-Peerlink-Token": muse})
+        assert status == 201
+        print("ok: MAX_BODY_BYTES 413 (content-length + chunked)")
+
+        # SSE 드레인: 기존 세션 유지, 신규 차단, 상한 후 남은 수 보고
+        conn_a, resp_a = open_sse(PORT, gemini)
+        assert resp_a.status == 200
+        assert b"endpoint" in resp_a.readline()
+        resp_a.readline(); resp_a.readline()
+        _, drained = post_json(18771, "/drain", {"timeout": 0.5})
+        assert drained["drained"] is False and drained["remaining"] == 1, drained
+        assert drained["draining"] is True
+        # 새 슬롯(b)은 드레인 영향 없이 새 SSE를 받는다.
+        _, hb = get_json(18772, "/health")
+        assert hb["draining"] is False
+        conn_b, resp_b = open_sse(PORT + 1, gemini)
+        assert resp_b.status == 200
+        resp_b.readline(); resp_b.readline(); resp_b.readline()
+        # 드레인 중인 구 슬롯은 신규 SSE를 503으로 막는다.
+        conn_new, resp_new = open_sse(PORT, gemini)
+        assert resp_new.status == 503, resp_new.status
+        resp_new.read(); conn_new.close()
+        # 기존 세션이 끝나면 드레인이 완료된다.
+        resp_a.close(); conn_a.close()
+        _, drained = post_json(18771, "/drain", {"timeout": 5})
+        assert drained["drained"] is True and drained["remaining"] == 0, drained
+        # undrain하면 다시 신규 SSE를 받는다.
+        post_json(18771, "/undrain", {})
+        conn_a2, resp_a2 = open_sse(PORT, gemini)
+        assert resp_a2.status == 200
+        resp_a2.readline(); resp_a2.readline(); resp_a2.readline()
+        resp_a2.close(); conn_a2.close()
+        resp_b.close(); conn_b.close()
+        print("ok: admin 1:1 health + SSE drain (block new, wait existing)")
+    finally:
+        for p in procs:
+            stop(p)
+
+
 if __name__ == "__main__":
+    test_parse_ver_semver()
+    test_cutover_slot_health_and_drain()
+    test_reconciler()
+    test_admin_drain_and_body_limit()
     test_pl2_protocol()
     test_add_agent()
     test_task_queue()

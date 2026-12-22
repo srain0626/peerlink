@@ -5,7 +5,7 @@ import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-PORT = 18765
+PORT = 18769  # SSH 터널 기본 포트(18765)와 충돌 방지
 TEST_HOME = Path(tempfile.mkdtemp(prefix="peerlink-home-"))
 os.environ["PEERLINK_HOME"] = str(TEST_HOME)
 

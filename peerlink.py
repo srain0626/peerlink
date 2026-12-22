@@ -18,7 +18,7 @@
 
 표준 라이브러리만 사용한다. 기본 바인딩은 127.0.0.1, 토큰 인증 필수.
 """
-import argparse, json, os, re, secrets, sqlite3, subprocess, sys, threading, time
+import argparse, contextlib, json, os, re, secrets, sqlite3, subprocess, sys, threading, time
 import urllib.request, urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -209,6 +209,8 @@ class Bus:
               attempts INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS tasks_assignee_state
               ON tasks(assignee, state);
+            CREATE INDEX IF NOT EXISTS messages_recipient_read
+              ON messages(recipient, read, id);
             CREATE TABLE IF NOT EXISTS peers(
               name TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'http',
               token_hash TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -232,10 +234,24 @@ class Bus:
             c.execute("ALTER TABLE tasks ADD COLUMN prio INTEGER"
                       " NOT NULL DEFAULT 2")
 
+    @contextlib.contextmanager
     def _conn(self):
+        # sqlite3.Connection의 컨텍스트 매니저는 commit/rollback만 하고
+        # close하지 않는다. 닫지 않으면 연결이 참조 사이클에 걸려 GC까지
+        # 살아남고, 연결마다 페이지 캐시(기본 2MiB)와 fd를 들고 있어
+        # health 폴링만으로 RSS가 시간당 수백 MB씩 차올랐다(2026-12-22 실측:
+        # health 1회당 연결 31개 잔류). 여기서 확실히 닫는다.
         c = sqlite3.connect(self.db_path, timeout=30)
         c.row_factory = sqlite3.Row
-        return c
+        c.execute("PRAGMA cache_size=-256")  # 연결당 페이지 캐시 256KiB 상한
+        try:
+            yield c
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        finally:
+            c.close()
 
     def post(self, sender, recipient, kind, body, reply_to=None, status="open", meta=None,
              group_id=1, link_id=None, re=None, prio=2, protocol=None):
@@ -264,6 +280,15 @@ class Bus:
         q += " ORDER BY id DESC LIMIT ?"
         with self._conn() as c:
             return [dict(r) for r in c.execute(q, (peer, peer + "@%", limit))][::-1]
+
+    def unread_stats(self, peer):
+        """health용: 본문을 로드하지 않고 미읽음 수와 최신 id만 센다."""
+        with self._conn() as c:
+            r = c.execute(
+                "SELECT COUNT(*) AS n, MAX(id) AS latest FROM messages"
+                " WHERE (recipient=? OR recipient LIKE ?) AND read=0",
+                (peer, peer + "@%")).fetchone()
+            return {"count": r["n"], "latest_id": r["latest"] or 0}
 
     def recent(self, limit=50):
         with self._conn() as c:
@@ -1511,9 +1536,7 @@ class App:
 
     def health(self):
         def unread(peer):
-            msgs = self.bus.inbox(peer, unread_only=True, limit=1000)
-            return {"count": len(msgs),
-                    "latest_id": msgs[-1]["id"] if msgs else 0}
+            return self.bus.unread_stats(peer)
         pickle_seen = self.bus.kv_get("last_seen_pickle")
         pickle_recent = False
         if pickle_seen:
@@ -3240,6 +3263,7 @@ def main():
                    help="피클 오프라인 시 재연결 간격(초)")
 
     sub.add_parser("status", help="서버·피클 상태")
+    sub.add_parser("version", help="버전 출력")
     c = sub.add_parser("add-agent", help="새 피어 한 번에 추가 (등록+토큰+스니펫)")
     c.add_argument("name", help="피어 이름 (소문자·숫자·하이픈)")
     c.add_argument("--kind", choices=list(AGENT_KINDS), default="http")
@@ -3287,6 +3311,9 @@ def main():
         c.add_argument("--lease-seconds", type=int, default=None)
 
     args = p.parse_args()
+    if args.cmd == "version":
+        print(VERSION)
+        return 0
     if args.cmd == "serve":
         serve(args)
     else:

@@ -298,12 +298,17 @@ class Bus:
             self.cond.notify_all()
         return mid
 
-    def wait_for(self, peer, after, timeout):
-        """after 이후 새 메시지가 올 때까지 대기 (즉시 알림 + 2초 폴백)."""
+    def wait_for(self, peer, after=None, timeout=25):
+        """after 이후 새 메시지가 올 때까지 대기 (즉시 알림 + 2초 폴백).
+
+        after가 None이거나 0 이하이면 호출 시점의 max_message_id()부터 기다려,
+        과거 읽은 메시지 전체를 다시 역직렬화하거나 즉시 반환하지 않는다.
+        """
+        if after is None or after <= 0:
+            after = self.max_message_id()
         deadline = time.time() + timeout
         while True:
-            msgs = [m for m in self.inbox(peer, limit=200)
-                    if m["id"] > after]
+            msgs = self.inbox(peer, limit=200, after_id=after)
             if msgs or time.time() >= deadline:
                 return msgs
             with self.cond:
@@ -332,14 +337,23 @@ class Bus:
                 " OR LOWER(recipient) LIKE LOWER(?) ESCAPE '\\')",
                 (peer, esc + "@%"))
 
-    def inbox(self, peer, unread_only=False, limit=50):
+    def inbox(self, peer, unread_only=False, limit=50, after_id=None):
         cond, args = self._recipient_match(peer)
         q = f"SELECT * FROM messages WHERE {cond}"
+        params = list(args)
         if unread_only:
             q += " AND read=0"
+        if after_id is not None:
+            q += " AND id>?"
+            params.append(int(after_id))
+            q += " ORDER BY id ASC LIMIT ?"
+            params.append(limit)
+            with self._conn() as c:
+                return [dict(r) for r in c.execute(q, tuple(params))]
         q += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
         with self._conn() as c:
-            return [dict(r) for r in c.execute(q, (*args, limit))][::-1]
+            return [dict(r) for r in c.execute(q, tuple(params))][::-1]
 
     def unread_stats(self, peer):
         """health용: 본문을 로드하지 않고 미읽음 수와 최신 id만 센다."""
@@ -2386,7 +2400,8 @@ def mcp_call_tool(app, name, args, me, sender_group=None):
         log(f"mcp #{mid} {me}->{recipient} {kind}")
         return f"보냄 #{mid} ({me} -> {recipient}, {kind})"
     if name == "peerlink_wait":
-        after = int(args.get("after_id", 0))
+        raw_after = args.get("after_id")
+        after = int(raw_after) if raw_after is not None else None
         timeout = min(int(args.get("timeout_seconds", 25)), 25)
         msgs = app.bus.wait_for(me, after, timeout)
         for m in msgs:
@@ -3279,7 +3294,7 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                         app.bus.mark_read(m["id"])
                 return self._json(200, {"me": me, "messages": msgs}, cookie)
             if path == "/wait":
-                after = int(q.get("after", ["0"])[0])
+                after = int(q["after"][0]) if q.get("after") else None
                 timeout = min(int(q.get("timeout", ["25"])[0]), 55)
                 msgs = app.bus.wait_for(me, after, timeout)
                 for m in msgs:

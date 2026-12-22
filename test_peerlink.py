@@ -1186,7 +1186,124 @@ def test_address_normalization():
     print("ok: 주소 정규화 마이그레이션 + 인박스 매칭 + health 전 그룹 노출")
 
 
+def test_wait_sql_pushdown():
+    """peerlink_wait / Bus.wait_for는 SQL AND id>? 푸시다운으로 과거 본문 역직렬화를 제거해야 한다."""
+    import contextlib, threading
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    tmp = tempfile.mkdtemp(prefix="peerlink-wait-pushdown-")
+    bus = peerlink.Bus(f"{tmp}/test.db")
+    tokens = {f"tok-{n}": n for n in peerlink.DEFAULT_PEERS}
+    app = peerlink.App(bus, None, tokens, PORT)
+
+    # 대량 과거 메시지(300건, 건당 8KiB 본문) 적재 및 읽음 처리
+    big_body = "PL2 say muse>gemini\nnote:" + ("X" * 8192)
+    last_id = 0
+    for _ in range(300):
+        last_id = bus.post("muse", "gemini", "say", big_body)
+        bus.mark_read(last_id)
+    other_id = bus.post("muse", "pickle", "say", "PL2 say muse>pickle\nnote:other")
+
+    # 1) EXPLAIN QUERY PLAN 증거: SCAN messages(풀스캔)가 아니라 INTEGER PRIMARY KEY (rowid>?) 범위 탐색
+    cond, args = bus._recipient_match("gemini")
+    with bus._conn() as c:
+        plan_rows = list(c.execute(
+            f"EXPLAIN QUERY PLAN SELECT * FROM messages WHERE {cond} AND id>? ORDER BY id ASC LIMIT ?",
+            (*args, last_id, 200),
+        ))
+    plan_detail = " | ".join(str(tuple(r)) for r in plan_rows)
+    assert "USING INTEGER PRIMARY KEY (rowid>?)" in plan_detail, plan_detail
+    assert "SCAN messages" not in plan_detail, plan_detail
+
+    # 2) 10동시 wait 폴링 중 row 역직렬화 카운터 증거 (새 메시지 없을 때 0행 역직렬화)
+    orig_conn = bus._conn
+    fetched_rows = []
+    executed_sqls = []
+    count_lock = threading.Lock()
+
+    class CountingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            cur = self._inner.execute(sql, params)
+            if "FROM messages" in sql and "SELECT *" in sql:
+                rows = cur.fetchall()
+                with count_lock:
+                    executed_sqls.append((sql, tuple(params)))
+                    fetched_rows.append(len(rows))
+                return iter(rows)
+            return cur
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    @contextlib.contextmanager
+    def tracked_conn():
+        with orig_conn() as c:
+            yield CountingConn(c)
+
+    bus._conn = tracked_conn
+    try:
+        # (a) 명시적 after_id = other_id 로 10개 스레드 동시 폴링 타임아웃(0.25s)
+        results = [None] * 10
+        threads = [
+            threading.Thread(
+                target=lambda idx=i: results.__setitem__(
+                    idx, bus.wait_for("gemini", other_id, 0.25)
+                )
+            )
+            for i in range(10)
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(5)
+        assert all(r == [] for r in results), results
+        assert executed_sqls, "SELECT * 쿼리가 기록되어야 함"
+        assert all("AND id>?" in s for s, _ in executed_sqls), executed_sqls
+        assert sum(fetched_rows) == 0, (
+            f"새 메시지가 없는데 {sum(fetched_rows)}행이 역직렬화됨 (구 코드는 2000행+)"
+        )
+
+        # (b) MCP peerlink_wait에서 after_id 생략 시 과거 300건을 반환/역직렬화하지 않고 신규 1건만 수신
+        fetched_rows.clear()
+        mcp_out = {}
+        waiter = threading.Thread(
+            target=lambda: mcp_out.setdefault(
+                "text",
+                peerlink.mcp_call_tool(
+                    app, "peerlink_wait", {"timeout_seconds": 3}, "gemini"
+                ),
+            )
+        )
+        waiter.start()
+        time.sleep(0.15)
+        new_mid = bus.post("muse", "GEMINI@1", "say", "PL2 say muse>gemini\nnote:pushdown-ok")
+        waiter.join(5)
+        assert f"#{new_mid}" in mcp_out.get("text", ""), mcp_out
+        assert f"#{last_id}" not in mcp_out.get("text", ""), "과거 메시지가 섞여 반환됨"
+        assert sum(fetched_rows) == 1, f"신규 1건만 역직렬화되어야 하나 {fetched_rows} 기록됨"
+
+        # (c) 200건 초과 버스트 시 after 직후 가장 오래된 순서(ASC)부터 누락 없이 페이지네이션
+        burst_ids = [
+            bus.post("muse", "gemini", "say", f"PL2 say muse>gemini\nnote:b{i}")
+            for i in range(205)
+        ]
+        page1 = bus.wait_for("gemini", new_mid, 1)
+        assert len(page1) == 200
+        assert [m["id"] for m in page1] == burst_ids[:200], (
+            "버스트 시 after 직후 첫 5건이 잘리지 않고 ASC 순서로 와야 함"
+        )
+        page2 = bus.wait_for("gemini", page1[-1]["id"], 1)
+        assert [m["id"] for m in page2] == burst_ids[200:]
+    finally:
+        bus._conn = orig_conn
+    print("ok: peerlink_wait SQL id>? pushdown (0-row idle deserialization + burst ASC pagination)")
+
+
 if __name__ == "__main__":
+    test_wait_sql_pushdown()
     test_conn_close()
     test_four_fixes()
     test_address_normalization()

@@ -79,6 +79,9 @@ def parse_pl(body, peers=None):
                         " 형식이어야 함 (PL1도 수신 허용)")
         return warnings, parsed
     parsed["version"] = int(head[0][2:])
+    if parsed["version"] == 1:
+        warnings.append("PL1 금지: PL2로 보낼 것 "
+                        "(PL2 <kind> <from>><to> re=<원본id>)")
     kind, route = head[1], head[2]
     if kind not in PL_KINDS:
         warnings.append(f"kind 오류: {kind}")

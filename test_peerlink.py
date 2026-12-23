@@ -1090,6 +1090,45 @@ def test_four_fixes():
         pass
     assert app.health()["violations_recent"], "위반 로깅"
     print("ok: lead 위계 그룹 간 + reply_to 우회 차단 + 위반 로깅")
+    # system 재촉 회신 예외: 하위가 stale 재촉에 ack/progress로 답하면
+    # 대표 우회로 거부하지 않고 원본 작업 lease를 갱신한다.
+    # (2026-12-23 Local-fnhid-server 거부-재시도 루프 회귀)
+    task_mid = app.post_message(
+        "Muse-fnhid", "worker-x", "task",
+        "PL2 task Muse-fnhid>worker-x prio=1\nact:FIX", sender_group=gid2)
+    with bus._conn() as c:
+        c.execute("UPDATE tasks SET ack_deadline_at=? WHERE message_id=?",
+                  (time.time() - 60, task_mid))
+    assert app.escalate_stale_tasks() >= 1
+    nudge = [m for m in bus.inbox("worker-x") if m["sender"] == "system"
+             and "STALE" in m["body"]][-1]
+    app.post_message("worker-x", "system", "ack",
+                     f"PL2 ack worker-x>system re={nudge['id']}\nstate:WIP",
+                     reply_to=nudge["id"], sender_group=gid2)
+    trow = bus.task_for_message(task_mid)
+    assert trow["state"] == "working" and trow["assignee"] == "worker-x", trow
+    app.post_message("worker-x", "system", "progress",
+                     f"PL2 progress worker-x>system re={nudge['id']}\n"
+                     "state:WIP pct:50",
+                     reply_to=nudge["id"], sender_group=gid2)
+    # 작업을 닫는 result를 system에 보내는 건 여전히 차단 (대표 경유)
+    try:
+        app.post_message("worker-x", "system", "result",
+                         f"PL2 result worker-x>system re={nudge['id']}\n"
+                         "state:DONE",
+                         reply_to=nudge["id"], sender_group=gid2)
+        raise AssertionError("result to system should be blocked")
+    except PermissionError:
+        pass
+    # system 메시지가 아닌 원본을 붙인 ack 우회도 여전히 차단
+    try:
+        app.post_message("worker-x", "system", "ack",
+                         f"PL2 ack worker-x>system re={fake}\nstate:WIP",
+                         reply_to=fake, sender_group=gid2)
+        raise AssertionError("ack with non-system orig should be blocked")
+    except PermissionError:
+        pass
+    print("ok: system 재촉 ack/progress 예외 + result/우회 차단 유지")
     # 1b) stale 에스컬레이션
     mid2 = app.post_message("muse", "pickle", "task",
                             "PL2 task muse>pickle prio=1\nact:FIX")

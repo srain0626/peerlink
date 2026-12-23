@@ -1723,11 +1723,28 @@ class App:
                 # 예외는 원본 작업에 대표가 관여한 회신만 허용한다.
                 # reply_to만 붙이면 우회되던 구멍을 막는다.
                 orig = self.bus.get(reply_to) if reply_to else None
+                # system 재촉(stale 에스컬레이션/PL 피드백)에 대한
+                # ack/progress 회신은 대표 우회가 아니다. 이 예외가 없으면
+                # 하위 에이전트가 재촉에 답할 때마다 거부돼 재시도 루프에
+                # 빠진다 (2026-12-23 Local-fnhid-server 실측). result 등
+                # 작업을 닫는 회신은 대표/배정자에게 보내야 하므로 제외.
+                system_reply = False
+                if orig and orig["sender"] == "system" \
+                        and target_name == "system" \
+                        and orig["recipient"].split("@")[0] == sender:
+                    try:
+                        ometa = json.loads(orig["meta"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        ometa = {}
+                    system_reply = bool(ometa.get("escalation")
+                                        or ometa.get("pl_feedback"))
                 allowed = bool(
-                    eff in ("result", "ack", "progress", "limit",
-                            "cap", "handoff", "cancel")
-                    and orig and lead in (orig["sender"],
-                                          orig["recipient"].split("@")[0]))
+                    orig and (
+                        (eff in ("result", "ack", "progress", "limit",
+                                 "cap", "handoff", "cancel")
+                         and lead in (orig["sender"],
+                                      orig["recipient"].split("@")[0]))
+                        or (eff in ("ack", "progress") and system_reply)))
                 if not allowed:
                     self._log_violation("hierarchy", sender, recipient,
                                         f"lead({lead}) 우회 시도 kind={eff}")
@@ -1775,13 +1792,23 @@ class App:
         elif reply_to:
             orig = self.bus.get(reply_to)
             if orig:
+                # system 재촉에 대한 ack/progress는 재촉이 가리키는 원본
+                # 작업의 lease를 갱신한다 (담당자 본인일 때만. 배정자가
+                # ack해 작업을 자기에게 재배정하는 사고 방지).
+                task_ref = reply_to
+                if eff in ("ack", "progress") \
+                        and orig["sender"] == "system" \
+                        and orig["reply_to"]:
+                    t = self.bus.task_for_message(orig["reply_to"])
+                    if t and t["assignee"] == sender:
+                        task_ref = orig["reply_to"]
                 if eff == "ack":
                     # ack는 claim(working)일 뿐이다. 원본을 닫지 않는다.
-                    self.bus.ack_task(reply_to, sender)
+                    self.bus.ack_task(task_ref, sender)
                 elif eff == "progress":
                     # 중간 진행: lease 갱신만, 작업은 열린 채 둔다.
                     try:
-                        self.bus.heartbeat_task(sender, reply_to)
+                        self.bus.heartbeat_task(sender, task_ref)
                     except (KeyError, PermissionError, ValueError):
                         pass
                 elif eff == "cancel":

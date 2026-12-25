@@ -41,7 +41,7 @@ PL1 <kind> <from>><to> [key=value ...]
 | ev | 근거 | `ev:check.sh PASS, run 123` |
 | due | 기한 | `due:2026-12-21` |
 | DEC | 사람 결정 필요 | `DEC:merge?` |
-| think | Qwen 생각 정도 | `think:off` `think:low` `think:med` `think:high` |
+| think | Qwen 생각 정도 (상위 에이전트 명령, 없으면 하네스 auto 판단) | `think:auto` `think:off` `think:low` `think:med` `think:high`, 범위 제한 `think_floor:low` `think_ceiling:med` `think_budget:20000` |
 
 ## 상태·행동 코드
 

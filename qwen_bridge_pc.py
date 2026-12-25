@@ -2,10 +2,13 @@
 """Qwen peerlink 브리지 (Windows/Linux 상주).
 
 peerlink qwen 인박스를 폴링해 llama.cpp API로 직접 답한다 (하네스 없음).
-생각 정도는 항상 high 고정이다 (2026-12-21 사용자 지시).
+생각 정도는 적응형이다 (2026-12-25 사용자 지시): task는 하네스가 호출마다
+판단하고(think=auto), 상위 에이전트가 본문에 think:/think_floor:/
+think_ceiling:/think_budget: 줄로 직접 명령할 수도 있다. ask/say 직접
+답변은 본문 난이도로 추정하되 명시 지정을 우선한다.
 
 환경변수:
-  PEERLINK_SERVER  기본 http://127.0.0.1:8765
+  PEERLINK_SERVER  기본 https://ubuntu-server.tailc2e7fb.ts.net/peerlink
   PEERLINK_TOKEN   qwen 피어 토큰 (없으면 같은 폴더 token-qwen.txt)
   QWEN_API         기본 http://127.0.0.1:8080/v1
   QWEN_API_KEY     llama.cpp API 키 (없으면 같은 폴더 qwen-api-key, 둘 다 없으면 빈 값)
@@ -25,17 +28,53 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.environ.get(
-    "PEERLINK_SERVER", "http://127.0.0.1:8765")
+    "PEERLINK_SERVER", "https://ubuntu-server.tailc2e7fb.ts.net/peerlink")
 QWEN_API = os.environ.get("QWEN_API", "http://127.0.0.1:8080/v1")
 MODEL = "qwen4-local/qwen4-35b"
-THINK = {"off": (False, 0, 1024), "low": (True, 512, 2048),
-         "med": (True, 2048, 4096), "high": (True, 8192, 12288)}
+THINK = {"off": (False, 0, 2048), "low": (True, 1024, 3072),
+         "med": (True, 4096, 6144), "high": (True, 8192, 12288)}
 
 SYSTEM = """너는 Qwen4, 사용자의 PC에서 도는 로컬 LLM이자 peerlink 동료 채널의 피어다.
-Muse·피클·Gemini와 수평적 동료 관계다. 소통 규약 PL1: 첫 줄
-"PL1 <kind> <from>><to>", 본문은 "field:value" 줄 나열. 표준 필드
-ref/head/ci/blk/nb/ver/state/act/q/ans/ev/due/DEC. 인사·수식어 없이
+Muse·피클·Gemini와 수평적 동료 관계다. 소통 규약 PL2 (PL1 금지): 첫 줄
+"PL2 <kind> qwen><상대> re=<원본id>", 본문은 "field:value" 줄 나열. 표준 필드
+ref/head/ci/blk/nb/ver/state/act/q/ans/ev/due/cause/scope/note/DEC/eta/pct/next/cap/wip.
+verify:/unver:/validNB:/invalidNB: 같은 비표준 필드 금지, ev: 안에 넣어라.
+상태는 WIP/RDY/BLK/FAIL/PASS/DONE/PARTIAL만. 인사·수식어 없이
 사실만, 한 줄에 하나, 10줄 이내로 답해라. 모르는 것은 ans:?로 밝혀라."""
+
+
+_PL2_RENAME = {"verify": "ev:verify ", "unver": "ev:unverified ",
+               "validNB": "ev:validNB=", "invalidNB": "ev:invalidNB=",
+               "verdict": "ev:verdict=", "comment": "ev:comment=",
+               "pr_comment": "ev:pr_comment=", "author_excl": "ev:author_excl=",
+               "live": "ev:live=", "status": "ev:status="}
+
+
+def normalize_pl2(answer, peer, sender, msg_id, kind):
+    """송신 전 PL2 강제 정규화 (2026-12-23 사용자 지시: PL1 금지).
+
+    PL1 헤더를 PL2로 바꾸고 re=를 채우며, 비표준 필드(verify/unver/
+    validNB 등)와 비표준 상태를 표준 필드/상태로 옮긴다.
+    """
+    text = (answer or "").strip()
+    lines = text.splitlines()
+    if lines and re.match(r"^PL[12]\s+\w+\s+\S+>\S+", lines[0]):
+        head = re.sub(r"^PL1\b", "PL2", lines[0])
+        if kind in ("ack", "progress", "result", "cancel", "handoff") \
+                and " re=" not in head:
+            head += f" re={msg_id}"
+        lines[0] = head
+    else:
+        lines = [f"PL2 {kind} {peer}>{sender} re={msg_id}"] + lines
+    out = []
+    for ln in lines:
+        m = re.match(r"^([A-Za-z_]+):(.*)$", ln)
+        if m and m.group(1) in _PL2_RENAME and not ln.startswith("PL2 "):
+            ln = _PL2_RENAME[m.group(1)] + m.group(2).strip()
+        ln = ln.replace("state:DONE_WITH_UNVERIFIED", "state:DONE")
+        ln = ln.replace("state:CHANGES_NEEDED", "state:BLK")
+        out.append(ln)
+    return "\n".join(out)
 
 
 def read_file(name):
@@ -117,12 +156,48 @@ def peer_header(msg, level, harness=False):
             f"{msg['body'][:600]}\n")
 
 
+def think_directive(msg):
+    """상위 에이전트의 think 명령을 본문 앞부분에서 읽는다.
+
+    think:auto|off|low|med|high (고정 명령), think_floor:/think_ceiling:/
+    think_budget: (auto 범위 제한). 없으면 빈 dict = 하네스 자체 판단.
+    """
+    out = {}
+    for line in str(msg.get("body") or "").splitlines()[:12]:
+        s = line.strip()
+        m = re.match(r"think(_floor|_ceiling)?\s*[:=]\s*(auto|off|low|med|high)\b",
+                     s, re.I)
+        if m:
+            out["think" + (m.group(1) or "")] = m.group(2).lower()
+            continue
+        m = re.match(r"think_budget\s*[:=]\s*(\d+)", s, re.I)
+        if m:
+            out["think_budget"] = int(m.group(1))
+    return out
+
+
 def think_level(msg):
-    return "high"  # 2026-12-21 사용자 지시: 항상 high 고정
+    """task는 auto(하네스 호출별 판단)가 기본, 명시 명령이 있으면 그 값."""
+    return think_directive(msg).get("think") or "auto"
+
+
+def direct_think_level(msg):
+    """ask/say 직접 답변용 단일 호출 수준: 명시 명령 우선, 없으면 난이도 추정."""
+    level = think_level(msg)
+    if level != "auto":
+        return level
+    body = str(msg.get("body") or "")
+    hard = ("리뷰", "검증", "설계", "분석", "왜", "원인", "적대", "보안",
+            "review", "verify", "design", "analy", "adversarial", "security")
+    if len(body) > 1200 or sum(k in body.lower() for k in hard) >= 2:
+        return "high"
+    if len(body) > 300 or any(k in body.lower() for k in hard):
+        return "med"
+    return "low"
 
 
 def direct_chat(msg, context):
-    level = think_level(msg)
+    level = direct_think_level(msg)
     enable, budget, max_tokens = THINK[level]
     payload = {
         "model": os.environ.get("QWEN_MODEL", "qwen4-35b"),
@@ -131,7 +206,7 @@ def direct_chat(msg, context):
             {"role": "user", "content":
              f"[최근 채널 맥락]\n{context}\n\n[너에게 온 메시지 #{msg['id']} "
              f"{msg['sender']}->qwen {msg['kind']}]\n{msg['body']}\n\n"
-             "PL1 형식으로 답해라."}],
+             f"PL2 result qwen>{msg['sender']} re={msg['id']} 형식으로 답해라. PL1 금지."}],
         "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": enable},
         "reasoning_budget": budget,
@@ -202,13 +277,13 @@ def _headless():
 
 
 def opencode_run(msg, context):
-    level = think_level(msg)
+    level = direct_think_level(msg)
     prompt = (
         f"{SYSTEM}\n\n[최근 채널 맥락]\n{context}\n\n"
         f"[너에게 온 작업 #{msg['id']} {msg['sender']}->qwen {msg['kind']}]\n"
         f"{msg['body']}\n\n"
         f"생각 정도: {level}. 작업 디렉토리 안에서 도구를 써서 수행하고, "
-        "최종 답변은 PL1 result 형식으로만 출력해라. "
+        "최종 답변은 PL2 result 형식으로만 출력해라. PL1 금지. "
         "PR 승인·병합, 비밀정보 출력, 작업 디렉토리 밖 파일 수정은 금지다.")
     proc = subprocess.run(
         ["opencode", "run", "--model", MODEL, "--auto", prompt],
@@ -246,18 +321,19 @@ def handle(msg):
             import harness
             answer = harness.run_agent(
                 f"[작업 #{msg['id']} {msg['sender']}->qwen]\n{msg['body']}\n"
-                f"최종 답변 첫 줄은 PL1 result qwen>{msg['sender']} 로 써라.",
+                f"최종 답변 첫 줄은 PL2 result qwen>{msg['sender']} re={msg['id']} 로 써라. PL1 금지, verify:/unver:/validNB: 비표준 필드는 ev: 안에 넣어라.",
                 think=think_level(msg), context=context,
                 header=peer_header(msg, think_level(msg), harness=True),
                 task_id=msg["id"], title=msg["body"][:80])
         else:
             answer = direct_chat(msg, context)
     except Exception as e:  # noqa: BLE001
-        answer = (f"PL1 result qwen>{msg['sender']}\nstate:BLK "
+        answer = (f"PL2 result qwen>{msg['sender']} re={msg['id']}\nstate:BLK "
                   f"cause:{'harness' if use_harness else 'api'}-error\n"
                   f"note:{str(e)[:200]}")
     stop_hb.set()
     kind = "result" if msg["kind"] in ("ask", "task") else "say"
+    answer = normalize_pl2(answer, "qwen", msg["sender"], msg["id"], kind)
     live_append(f"\n@@peer qwen->{msg['sender']} {kind} "
                 f"reply_to #{msg['id']}\n{answer[:600]}\n")
     api("POST", "/messages", {"from": "qwen", "to": msg["sender"],

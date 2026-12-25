@@ -54,8 +54,48 @@ KINDS = {"say", "ask", "task", "result", "ack", "event",
 PL_KINDS = KINDS - {"event"}
 PL_FIELDS = {"ref", "head", "ci", "blk", "nb", "ver", "state", "act", "q",
              "ans", "ev", "due", "cause", "scope", "note", "DEC", "think",
+             "think_floor", "think_ceiling", "think_budget",
              "eta", "pct", "next", "limit", "reset", "cap", "wip", "file",
              "re", "prio"}
+THINK_ORDER = ["off", "low", "med", "high"]
+
+
+def apply_think_routing(body, think=None, think_floor=None,
+                        think_ceiling=None, think_budget=None):
+    """상위 에이전트의 명시적 think 라우팅 명령을 본문 앞부분에 삽입한다.
+
+    think=auto|off|low|med|high 고정/자동, think_floor/ceiling은 auto 범위,
+    think_budget은 작업당 reasoning 토큰 상한. 범위만 주면 think:auto를
+    함께 넣어 하네스가 범위 안에서 판단하게 한다. 하네스는 앞 12줄만
+    읽으므로 헤더 바로 다음 줄에 넣는다.
+    """
+    fields = []
+    if think_floor or think_ceiling or think_budget:
+        think = think or "auto"
+    if think:
+        if think not in THINK_ORDER + ["auto"]:
+            raise ValueError(f"bad think {think}")
+        fields.append(f"think:{think}")
+    for key, val in (("think_floor", think_floor),
+                     ("think_ceiling", think_ceiling)):
+        if val:
+            if val not in THINK_ORDER:
+                raise ValueError(f"bad {key} {val}")
+            fields.append(f"{key}:{val}")
+    if think_floor and think_ceiling and \
+            THINK_ORDER.index(think_floor) > THINK_ORDER.index(think_ceiling):
+        raise ValueError("think_floor > think_ceiling")
+    if think_budget:
+        fields.append(f"think_budget:{int(think_budget)}")
+    if not fields:
+        return body
+    lines = str(body or "").splitlines()
+    # 기존 think 명령 줄은 새 명령으로 교체한다 (중복 방지).
+    lines = [ln for ln in lines
+             if not re.match(r"\s*think(_floor|_ceiling|_budget)?\s*[:=]", ln)]
+    if lines and re.match(r"\s*PL[12]\s+\w+\b", lines[0]):
+        return "\n".join([lines[0], *fields, *lines[1:]])
+    return "\n".join([*fields, *lines])
 PL_STATES = {"WIP", "RDY", "RDY_FOR_HUMAN", "RDY_DECIDE", "BLK", "FAIL",
              "PASS", "DONE", "WAIT", "PARTIAL", "STALE", "CANCELLED"}
 PL_HEADER_RE = re.compile(
@@ -952,20 +992,41 @@ class QwenBridge:
 
     THINK_LEVELS = {
         # level: (enable_thinking, reasoning_budget, max_tokens)
-        "off": (False, 0, 1024),
-        "low": (True, 512, 2048),
-        "med": (True, 2048, 4096),
+        "off": (False, 0, 2048),
+        "low": (True, 1024, 3072),
+        "med": (True, 4096, 6144),
         "high": (True, 8192, 12288),
     }
 
     @classmethod
     def think_level(cls, msg):
-        """메시지의 think=off|low|med|high (헤더) 또는 think:low (본문 줄).
-        없으면 task는 med, 그 외는 low."""
-        m = re.search(r"think[:=](off|low|med|high)\b", msg["body"])
+        """상위 에이전트 think 명령 해석 (서버 직접 답변 경로).
+
+        think:off|low|med|high 고정, think:auto 또는 명령 없음이면
+        본문 난이도로 추정하고 think_floor:/think_ceiling: 범위로 자른다.
+        하네스 경로는 ThinkRouter가 호출마다 판단한다."""
+        body = msg["body"] or ""
+        m = re.search(r"^\s*think[:=](off|low|med|high)\b", body, re.M)
         if m:
             return m.group(1)
-        return "med" if msg["kind"] == "task" else "low"
+        hard = ("리뷰", "검증", "설계", "분석", "원인", "적대", "보안",
+                "review", "verify", "design", "analy", "adversarial")
+        hits = sum(k in body.lower() for k in hard)
+        if len(body) > 1200 or hits >= 2:
+            level = "high"
+        elif len(body) > 300 or hits:
+            level = "med"
+        else:
+            level = "low" if msg["kind"] != "task" else "med"
+        for key, is_floor in (("think_floor", True), ("think_ceiling", False)):
+            mm = re.search(rf"^\s*{key}[:=](off|low|med|high)\b", body, re.M)
+            if mm:
+                bound = mm.group(1)
+                if is_floor and THINK_ORDER.index(level) < THINK_ORDER.index(bound):
+                    level = bound
+                if not is_floor and THINK_ORDER.index(level) > THINK_ORDER.index(bound):
+                    level = bound
+        return level
 
     def _chat(self, msg):
         recent = self.app.bus.recent(10)
@@ -2168,7 +2229,10 @@ MCP_TOOLS = [
                     "본문 첫 줄은 'PL2 <kind> <from>><to> [re=<id>] [prio=0..3]'. "
                     "ack/progress/result/cancel/handoff는 re(원본 메시지 id) 필수. "
                     "progress는 lease만 갱신하고 작업을 닫지 않는다. "
-                    "prio 기본 2, prio=0(긴급)은 muse만. to를 생략하면 Muse에게 간다.",
+                    "prio 기본 2, prio=0(긴급)은 muse만. to를 생략하면 Muse에게 간다. "
+                    "qwen 수신 시 think 라우팅을 명시할 수 있다: think=auto(하네스 판단)/"
+                    "off/low/med/high(고정), think_floor/think_ceiling(auto 범위), "
+                    "think_budget(작업당 reasoning 토큰 상한).",
      "inputSchema": {"type": "object", "properties": {
          "body": {"type": "string"},
          "kind": {"type": "string",
@@ -2180,7 +2244,18 @@ MCP_TOOLS = [
                       "description": "원본 메시지 id (re와 동일)"},
          "re": {"type": "integer", "description": "답신 대상 메시지 id"},
          "prio": {"type": "integer", "minimum": 0, "maximum": 3,
-                  "default": 2, "description": "0 긴급(muse만) ~ 3 배경"}},
+                  "default": 2, "description": "0 긴급(muse만) ~ 3 배경"},
+         "think": {"type": "string",
+                   "enum": ["auto", "off", "low", "med", "high"],
+                   "description": "qwen think 라우팅: auto=하네스 판단, 그 외 고정"},
+         "think_floor": {"type": "string",
+                         "enum": ["off", "low", "med", "high"],
+                         "description": "auto 하한"},
+         "think_ceiling": {"type": "string",
+                           "enum": ["off", "low", "med", "high"],
+                           "description": "auto 상한"},
+         "think_budget": {"type": "integer", "minimum": 0,
+                          "description": "작업당 reasoning 토큰 상한"}},
          "required": ["body"]}},
     {"name": "peerlink_wait",
      "description": "새 peerlink 메시지가 올 때까지 기다린다 (최대 25초).",
@@ -2409,7 +2484,12 @@ def mcp_call_tool(app, name, args, me, sender_group=None):
         if kind not in KINDS - {"event"}:
             raise ValueError(f"bad kind {kind}")
         recipient = args.get("to") or ("pickle" if me == "muse" else "muse")
-        mid = app.post_message(me, recipient, kind, args.get("body", ""),
+        body = apply_think_routing(
+            args.get("body", ""), think=args.get("think"),
+            think_floor=args.get("think_floor"),
+            think_ceiling=args.get("think_ceiling"),
+            think_budget=args.get("think_budget"))
+        mid = app.post_message(me, recipient, kind, body,
                                args.get("reply_to") or args.get("re"),
                                sender_group=sender_group,
                                prio=args.get("prio"))
@@ -2450,7 +2530,8 @@ INSTRUCTIONS = """peerlink — Muse·피클·Gemini·Qwen의 동료(peer) 채널
 - 형식: 첫 줄 "PL2 <kind> <from>><to> [re=<원본 id>] [prio=0..3]", 본문은 "field:value" 줄 나열.
 - kind: say ask task result ack progress(진행, lease 갱신) cancel(취소) handoff(인계, 수신자=새 담당) limit(한도) cap(능력)
 - ack/progress/result/cancel/handoff는 re 필수. prio 기본 2, prio=0(긴급)은 muse만(타 피어는 1로 강등+경고).
-- 표준 필드: ref head ci blk nb ver state act q ans ev due cause scope note DEC eta pct next limit reset cap wip file
+- 표준 필드: ref head ci blk nb ver state act q ans ev due cause scope note DEC eta pct next limit reset cap wip file think think_floor think_ceiling think_budget
+- qwen think 라우팅(상위 에이전트 명시 명령): 본문 앞부분에 think:auto(하네스 호출별 판단)/think:off|low|med|high(고정), 범위 제한 think_floor:low think_ceiling:med think_budget:20000(작업당 reasoning 토큰 상한). 명령이 없으면 auto 기본. CLI는 --think/--think-floor/--think-ceiling/--think-budget, MCP peerlink_send는 동명 파라미터.
 - 상태 코드: WIP RDY RDY_FOR_HUMAN(=RDY_DECIDE) BLK FAIL PASS DONE WAIT PARTIAL STALE CANCELLED / 행동: REV FIX VER ASK DECIDE SHIP
 - state:PARTIAL인 result는 작업을 닫지 않는다. 마지막 줄 "@@json {...}" 구조화 꼬리 허용.
 - 인사·수식어 금지, 설명 대신 참조(ref=repo#번호), 한 줄에 사실 하나, 10줄 이내.
@@ -3818,9 +3899,11 @@ def cli(args):
         print(json.dumps(api(args, "GET", "/health"), ensure_ascii=False, indent=2))
     elif args.cmd in ("send", "ask", "task"):
         kind = {"send": "say", "ask": "ask", "task": "task"}[args.cmd]
-        body = args.body
-        if getattr(args, "think", None):
-            body = body.rstrip() + f"\nthink:{args.think}"
+        body = apply_think_routing(
+            args.body, think=getattr(args, "think", None),
+            think_floor=getattr(args, "think_floor", None),
+            think_ceiling=getattr(args, "think_ceiling", None),
+            think_budget=getattr(args, "think_budget", None))
         payload = {"from": args.sender, "to": args.to, "kind": kind,
                    "body": body}
         if getattr(args, "prio", None) is not None:
@@ -3920,8 +4003,15 @@ def main():
         c.add_argument("--to", default="pickle", help="수신 피어 이름 (list-agents 참조)")
         c.add_argument("--wait", type=int, default=0,
                        help="답변을 이 초만큼 기다림")
-        c.add_argument("--think", choices=["off", "low", "med", "high"],
-                       default=None, help="Qwen 생각 정도 (think= 필드로 전달)")
+        c.add_argument("--think", choices=["auto", "off", "low", "med", "high"],
+                       default=None,
+                       help="Qwen think 라우팅: auto=하네스 판단, 그 외 고정")
+        c.add_argument("--think-floor", choices=["off", "low", "med", "high"],
+                       default=None, help="auto 하한")
+        c.add_argument("--think-ceiling", choices=["off", "low", "med", "high"],
+                       default=None, help="auto 상한")
+        c.add_argument("--think-budget", type=int, default=None,
+                       help="작업당 reasoning 토큰 상한")
         c.add_argument("--prio", type=int, choices=[0, 1, 2, 3], default=None,
                        help="PL2 우선순위 0(긴급, muse만)~3(배경), 기본 2")
         c.add_argument("--re", type=int, default=None,

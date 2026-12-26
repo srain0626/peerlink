@@ -1139,6 +1139,9 @@ class Platform:
               state TEXT NOT NULL DEFAULT 'pending',
               requested_by INTEGER, created TEXT NOT NULL,
               UNIQUE(group_a, group_b));
+            CREATE TABLE IF NOT EXISTS password_resets(
+              code_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+              expires REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
             """)
             cols = {r["name"] for r in c.execute("PRAGMA table_info(messages)")}
             if "group_id" not in cols:
@@ -1206,6 +1209,81 @@ class Platform:
         with self.bus.lock, self.bus._conn() as c:
             c.execute("DELETE FROM sessions WHERE token_hash=?",
                       (_hl.sha256((token or "").encode()).hexdigest(),))
+
+    def change_password(self, user_id, current, new, keep_token=None):
+        """현재 비밀번호 확인 후 변경. 현재 세션을 빼고 전부 로그아웃시킨다."""
+        if len(new or "") < 8:
+            raise ValueError("비밀번호는 8자 이상")
+        with self.bus.lock, self.bus._conn() as c:
+            u = c.execute("SELECT * FROM users WHERE id=?",
+                          (user_id,)).fetchone()
+            if not u or not _pw_check(current or "", u["pw_hash"]):
+                raise PermissionError("현재 비밀번호가 틀렸어")
+            c.execute("UPDATE users SET pw_hash=? WHERE id=?",
+                      (_pw_hash(new), user_id))
+            c.execute("DELETE FROM password_resets WHERE user_id=?",
+                      (user_id,))
+            if keep_token:
+                c.execute("DELETE FROM sessions WHERE user_id=?"
+                          " AND token_hash<>?",
+                          (user_id,
+                           _hl.sha256(keep_token.encode()).hexdigest()))
+            else:
+                c.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+
+    def create_password_reset(self, username, ttl=1800):
+        """관리자 발급 일회용 재설정 코드. 해시만 저장, 사용자당 1개."""
+        alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+        raw = "".join(secrets.choice(alphabet) for _ in range(12))
+        code = "-".join(raw[i:i + 4] for i in range(0, 12, 4))
+        with self.bus.lock, self.bus._conn() as c:
+            u = c.execute("SELECT id FROM users WHERE username=?",
+                          (username or "",)).fetchone()
+            if not u:
+                raise ValueError("없는 아이디")
+            c.execute("DELETE FROM password_resets WHERE user_id=?",
+                      (u["id"],))
+            c.execute("INSERT INTO password_resets VALUES(?,?,?,0)",
+                      (_hl.sha256(raw.encode()).hexdigest(), u["id"],
+                       time.time() + ttl))
+        return code, ttl
+
+    def reset_password(self, username, code, new):
+        """재설정 코드로 비밀번호 교체. 성공 시 전 세션 삭제, 코드 폐기.
+        실패 5회면 코드를 폐기한다. 오류 메시지는 계정 존재를 드러내지 않는다."""
+        if len(new or "") < 8:
+            raise ValueError("비밀번호는 8자 이상")
+        raw = re.sub(r"[^A-Za-z0-9]", "", code or "").upper()
+        # 실패 기록(attempts 증가·코드 폐기)은 커밋돼야 하므로
+        # 트랜잭션 안에서 raise하지 않고 빠져나온 뒤 raise한다.
+        ok = False
+        with self.bus.lock, self.bus._conn() as c:
+            u = c.execute("SELECT id FROM users WHERE username=?",
+                          (username or "",)).fetchone()
+            r = c.execute("SELECT * FROM password_resets WHERE user_id=?",
+                          (u["id"],)).fetchone() if u else None
+            if r and r["expires"] < time.time():
+                c.execute("DELETE FROM password_resets WHERE user_id=?",
+                          (u["id"],))
+                r = None
+            if r and not secrets.compare_digest(
+                    _hl.sha256(raw.encode()).hexdigest(), r["code_hash"]):
+                if r["attempts"] + 1 >= 5:
+                    c.execute("DELETE FROM password_resets WHERE user_id=?",
+                              (u["id"],))
+                else:
+                    c.execute("UPDATE password_resets SET attempts=attempts+1"
+                              " WHERE user_id=?", (u["id"],))
+                r = None
+            if r:
+                c.execute("UPDATE users SET pw_hash=? WHERE id=?",
+                          (_pw_hash(new), u["id"]))
+                c.execute("DELETE FROM password_resets WHERE user_id=?",
+                          (u["id"],))
+                c.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
+                ok = True
+        if not ok:
+            raise ValueError("아이디/재설정 코드가 틀렸거나 만료됐어")
 
     # ---------------------------------------------------------- 그룹
     def role(self, group_id, user_id):
@@ -2861,12 +2939,15 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
             return None
 
         # ------------------------------------------------------ 플랫폼 API
-        def _session_user(self):
+        def _session_token(self):
             for part in self.headers.get("Cookie", "").split(";"):
                 part = part.strip()
                 if part.startswith("pl_session="):
-                    return app.platform.user_for_session(part[11:])
+                    return part[11:]
             return None
+
+        def _session_user(self):
+            return app.platform.user_for_session(self._session_token())
 
         def _api_error(self, e):
             code = 403 if isinstance(e, PermissionError) else 400
@@ -2962,14 +3043,22 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                         "Set-Cookie": f"pl_session={token}; Path=/; HttpOnly; "
                                       "SameSite=Lax; Max-Age=2592000"}), True
                 if path == "/api/auth/logout":
-                    for part in self.headers.get("Cookie", "").split(";"):
-                        part = part.strip()
-                        if part.startswith("pl_session="):
-                            pf.logout(part[11:])
+                    pf.logout(self._session_token())
                     return self._json(200, {"ok": True}, {
                         "Set-Cookie": "pl_session=; Path=/; Max-Age=0"}), True
+                if path == "/api/auth/reset-password":
+                    pf.reset_password(payload.get("username"),
+                                      payload.get("code"),
+                                      payload.get("new_password"))
+                    return self._json(200, {"ok": True}), True
                 if not user:
                     return self._json(401, {"error": "로그인 필요"}), True
+                if path == "/api/auth/change-password":
+                    pf.change_password(user["id"],
+                                       payload.get("current_password"),
+                                       payload.get("new_password"),
+                                       keep_token=self._session_token())
+                    return self._json(200, {"ok": True}), True
                 if path == "/api/groups":
                     group = pf.create_group(
                         user, payload.get("name", "새 그룹"),
@@ -3492,6 +3581,22 @@ Muse에게 받은 페어링 코드를 입력해. 코드는 24시간 유효하고
                 return self._json(201, {"pairing_code": code, "expires_in": ttl,
                                         "peer": peer,
                                         "mcp_url": f"{app.public_url}/mcp"})
+            if path == "/password-reset-code":
+                if me != "muse":
+                    return self._json(403, {"error": "muse only"})
+                try:
+                    reset_payload = json.loads(raw or b"{}")
+                except json.JSONDecodeError:
+                    reset_payload = {}
+                try:
+                    code, ttl = app.platform.create_password_reset(
+                        reset_payload.get("username"))
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                return self._json(201, {"reset_code": code,
+                                        "expires_in": ttl,
+                                        "username":
+                                        reset_payload.get("username")})
             if path in ("/agents", "/agents/remove"):
                 if me != "muse":
                     return self._json(403, {"error": "muse only"})
@@ -3895,6 +4000,14 @@ def cli(args):
         print(f"MCP URL: {res['mcp_url']}")
         print(f"페어링 코드: {res['pairing_code']} ({res['expires_in'] // 60}분 유효, 1회용)")
         print(f"{args.peer} MCP 커넥터 등록 화면에서 이 URL을 추가하고 인가 화면에 코드를 입력해줘.")
+    elif args.cmd == "reset-code":
+        res = api(args, "POST", "/password-reset-code",
+                  {"username": args.username})
+        print(f"재설정 코드: {res['reset_code']} "
+              f"({res['expires_in'] // 60}분 유효, 1회용)")
+        print(f"{args.username} 본인에게만 직접 전달해줘. "
+              "대시보드 로그인 화면 '비밀번호를 잊었어요'에서 "
+              "아이디+코드+새 비밀번호로 재설정하면 돼.")
     elif args.cmd == "status":
         print(json.dumps(api(args, "GET", "/health"), ensure_ascii=False, indent=2))
     elif args.cmd in ("send", "ask", "task"):
@@ -3994,6 +4107,9 @@ def main():
     sub.add_parser("list-agents", help="현재 피어 목록")
     c = sub.add_parser("pair", help="MCP 커넥터 페어링 코드 발급")
     c.add_argument("--peer", default="gemini")
+    c = sub.add_parser("reset-code",
+                       help="대시보드 비밀번호 재설정 코드 발급 (관리자)")
+    c.add_argument("username", help="재설정할 대시보드 아이디")
     sub.add_parser("lint", help="PL1/PL2 형식 검사 (stdin)")
     for name, help_ in [("send", "피클에게 say"), ("ask", "피클에게 질문"),
                         ("task", "피클에게 일 맡기기")]:

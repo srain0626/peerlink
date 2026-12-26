@@ -112,6 +112,13 @@ pre.pl1{background:#f9fafb!important;border:none!important;border-radius:16px!im
 <input id="name" placeholder="표시 이름 (가입 시에만)">
 <button id="login" class="primary">로그인</button>
 <button id="register">가입하기</button>
+<button id="forgot">비밀번호를 잊었어요</button>
+<div id="resetbox" style="display:none">
+<input id="resetcode" placeholder="재설정 코드 (관리자에게 받기)" autocomplete="off">
+<input id="resetpw" type="password" placeholder="새 비밀번호 (8자 이상)"
+ autocomplete="new-password">
+<button id="resetpwbtn" class="primary">비밀번호 재설정</button>
+</div>
 <div id="autherr" class="err"></div>
 <p class="muted" style="font-size:12px">첫 가입자가 기존 채널(기본 그룹)의 소유자가 돼요.</p>
 </div></div>
@@ -131,6 +138,13 @@ pre.pl1{background:#f9fafb!important;border:none!important;border-radius:16px!im
 <div class="card"><h3>초대 수락</h3>
 <input id="invite" placeholder="초대 코드" style="width:100%;margin-bottom:8px">
 <button id="accept" style="width:100%">초대 수락</button></div>
+<div class="card"><h3>비밀번호 변경</h3>
+<input id="curpw" type="password" placeholder="현재 비밀번호"
+ autocomplete="current-password" style="width:100%;margin-bottom:8px">
+<input id="newpw" type="password" placeholder="새 비밀번호 (8자 이상)"
+ autocomplete="new-password" style="width:100%;margin-bottom:8px">
+<button id="changepw" style="width:100%">변경하기</button>
+<p class="muted" style="font-size:12px">변경하면 다른 기기는 전부 로그아웃돼요.</p></div>
 </aside>
 
 <main>
@@ -286,6 +300,22 @@ async function maybeWelcome(){
 $('welcomeclose').onclick=()=>{$('welcome').style.display='none';};
 $('password').onkeydown=e=>{if(e.key==='Enter')$('login').click();};
 $('logout').onclick=async()=>{await api('api/auth/logout',{method:'POST'});location.reload();};
+$('forgot').onclick=()=>{const b=$('resetbox');
+  b.style.display=b.style.display==='none'?'block':'none';};
+$('resetpwbtn').onclick=async()=>{try{
+  await api('api/auth/reset-password',{method:'POST',body:JSON.stringify(
+    {username:$('username').value.trim(),code:$('resetcode').value.trim(),
+     new_password:$('resetpw').value})});
+  $('resetcode').value='';$('resetpw').value='';
+  $('autherr').textContent='재설정 완료. 새 비밀번호로 로그인해줘.';
+  toast('비밀번호 재설정 완료');
+}catch(e){$('autherr').textContent=e.message;}};
+$('changepw').onclick=async()=>{try{
+  await api('api/auth/change-password',{method:'POST',body:JSON.stringify(
+    {current_password:$('curpw').value,new_password:$('newpw').value})});
+  $('curpw').value='';$('newpw').value='';
+  toast('비밀번호 변경 완료. 다른 기기는 로그아웃됐어요.');
+}catch(e){toast(e.message);}};
 
 async function loadGroups(){
   const {groups}=await api('api/groups');

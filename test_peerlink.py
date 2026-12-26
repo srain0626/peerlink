@@ -336,6 +336,70 @@ def test_platform():
                     {"username": "bob", "password": "password2"})[0] == 200
         print("ok: platform register/login (first user owns default group)")
 
+        # 비밀번호 변경: 현재 비번 확인, 다른 세션만 로그아웃
+        alice2 = client()
+        assert call(alice2, "POST", "/api/auth/login",
+                    {"username": "alice", "password": "password1"})[0] == 200
+        status, _ = call(alice, "POST", "/api/auth/change-password",
+                         {"current_password": "wrongpass",
+                          "new_password": "password9"})
+        assert status == 403, status
+        status, _ = call(client(), "POST", "/api/auth/change-password",
+                         {"current_password": "password1",
+                          "new_password": "password9"})
+        assert status == 401, status
+        assert call(alice, "POST", "/api/auth/change-password",
+                    {"current_password": "password1",
+                     "new_password": "password9"})[0] == 200
+        assert call(alice, "GET", "/api/me")[0] == 200
+        assert call(alice2, "GET", "/api/me")[0] == 401
+        assert call(client(), "POST", "/api/auth/login",
+                    {"username": "alice", "password": "password1"})[0] == 401
+        assert call(client(), "POST", "/api/auth/login",
+                    {"username": "alice", "password": "password9"})[0] == 200
+        print("ok: change-password (verify current, other sessions out)")
+
+        # 재설정 코드: 관리자 CLI 발급, 틀린 코드 시도 제한, 1회용, 전 세션 삭제
+        r = subprocess.run([sys.executable, str(BASE / "peerlink.py"),
+                            "--server", f"http://127.0.0.1:{PORT}",
+                            "reset-code", "alice"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr + r.stdout
+        import re as _re3
+        m = _re3.search(r"재설정 코드: ([A-Z0-9-]{14})", r.stdout)
+        assert m, r.stdout
+        reset_code = m.group(1)
+        status, _ = call(client(), "POST", "/api/auth/reset-password",
+                         {"username": "alice", "code": "XXXX-XXXX-XXXX",
+                          "new_password": "password7"})
+        assert status == 400, status
+        assert call(client(), "POST", "/api/auth/reset-password",
+                    {"username": "alice", "code": reset_code.lower(),
+                     "new_password": "password7"})[0] == 200
+        assert call(alice, "GET", "/api/me")[0] == 401
+        status, _ = call(client(), "POST", "/api/auth/reset-password",
+                         {"username": "alice", "code": reset_code,
+                          "new_password": "password8"})
+        assert status == 400, status
+        assert call(alice, "POST", "/api/auth/login",
+                    {"username": "alice", "password": "password7"})[0] == 200
+        # 시도 5회 초과 시 코드 폐기
+        r = subprocess.run([sys.executable, str(BASE / "peerlink.py"),
+                            "--server", f"http://127.0.0.1:{PORT}",
+                            "reset-code", "alice"],
+                           capture_output=True, text=True)
+        reset_code2 = _re3.search(r"재설정 코드: ([A-Z0-9-]{14})",
+                                  r.stdout).group(1)
+        for _ in range(5):
+            call(client(), "POST", "/api/auth/reset-password",
+                 {"username": "alice", "code": "YYYY-YYYY-YYYY",
+                  "new_password": "password8"})
+        status, _ = call(client(), "POST", "/api/auth/reset-password",
+                         {"username": "alice", "code": reset_code2,
+                          "new_password": "password8"})
+        assert status == 400, status
+        print("ok: reset-code (admin issue, one-time, attempts capped)")
+
         _, d = call(alice, "GET", "/api/groups")
         assert any(g["id"] == 1 and g["my_role"] == "owner" for g in d["groups"]), d
         _, d = call(bob, "POST", "/api/groups",

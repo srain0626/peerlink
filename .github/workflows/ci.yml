@@ -18,3 +18,16 @@ jobs:
         run: |
           python3 test_peerlink.py
           python3 deploy/test_peerlink_update.py
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: typecheck and build web
+        working-directory: web
+        run: |
+          npm ci || npm install
+          npx tsc --noEmit
+          npm run build

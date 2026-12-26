@@ -49,6 +49,9 @@ if [ ! -f "$DEST/peerlink.py" ]; then
        "$SRC_DIR"/acp_adapter.py "$SRC_DIR"/qwen_bridge_pc.py \
        "$SRC_DIR"/mock_acp.py "$SRC_DIR"/notion_digest.py \
        "$SRC_DIR"/test_peerlink.py "$DEST/"
+    [ -f "$SRC_DIR/dashboard.html.gz" ] && cp "$SRC_DIR/dashboard.html.gz" "$DEST/" || true
+    cp -r "$SRC_DIR/peerlink_core" "$DEST/"
+    [ -d "$SRC_DIR/static" ] && cp -r "$SRC_DIR/static" "$DEST/" || true
     cp -r "$SRC_DIR/deploy" "$DEST/"
   fi
   rm -rf "$TMP"

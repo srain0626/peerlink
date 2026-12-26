@@ -681,7 +681,7 @@ def test_pl2_protocol():
         pickle = (BASE / "token-pickle.txt").read_text().strip()
         gemini = (BASE / "token-gemini.txt").read_text().strip()
         h = req("GET", "/health")
-        assert h["protocol"]["version"] == 2 and "progress" in h["protocol"]["kinds"], h["protocol"]
+        assert h["protocol"]["version"] >= 2 and "progress" in h["protocol"]["kinds"], h["protocol"]
 
         # PL2 task (prio 저장) -> ack(re) -> progress(lease 갱신, 안 닫힘)
         #   -> PARTIAL result(안 닫힘) -> result(닫힘)
@@ -1073,14 +1073,15 @@ def test_conn_close():
     bus = peerlink.Bus(f"{tmp}/test.db")
     bus.kv_set("k", "v")
     assert bus.kv_get("k") == "v"
-    fd_before = len(os.listdir("/proc/self/fd"))
+    fd_before = len(os.listdir("/proc/self/fd")) if os.path.exists("/proc/self/fd") else None
     for _ in range(300):
         bus.kv_get("k")
         bus.unread_stats("muse")
     lingering = [o for o in gc.get_objects() if type(o) is sqlite3.Connection]
-    fd_after = len(os.listdir("/proc/self/fd"))
+    fd_after = len(os.listdir("/proc/self/fd")) if os.path.exists("/proc/self/fd") else None
     assert not lingering, f"닫히지 않은 연결 {len(lingering)}개 잔류"
-    assert fd_after <= fd_before + 2, f"fd 증가 {fd_before} -> {fd_after}"
+    if fd_before is not None:
+        assert fd_after <= fd_before + 2, f"fd 증가 {fd_before} -> {fd_after}"
     # 예외 시 rollback + close
     try:
         with bus._conn() as c:
@@ -1204,10 +1205,14 @@ def test_four_fixes():
            and "STALE" in m["body"]]
     assert esc, esc
     print("ok: stale 작업 자동 재촉 에스컬레이션")
-    # 3) 대시보드 SSE/자동갱신 코드 존재
-    dash = (BASE / "dashboard.html").read_text(encoding="utf-8")
-    assert "EventSource('api/events')" in dash and "cache:'no-store'" in dash
-    assert "refreshAll" in dash
+    # 3) 대시보드 SSE/자동갱신 코드 존재 (인라인 또는 static 번들)
+    bundle_text = (BASE / "dashboard.html").read_text(encoding="utf-8")
+    assets_dir = BASE / "static" / "assets"
+    if assets_dir.exists():
+        for jf in assets_dir.glob("*.js"):
+            bundle_text += "\n" + jf.read_text(encoding="utf-8", errors="ignore")
+    assert "api/events" in bundle_text and "EventSource" in bundle_text, "missing SSE"
+    assert "no-store" in bundle_text, "missing no-store"
     print("ok: 대시보드 SSE 자동 갱신")
 
 def test_address_normalization():
@@ -1289,8 +1294,425 @@ def test_address_normalization():
     print("ok: 주소 정규화 마이그레이션 + 인박스 매칭 + health 전 그룹 노출")
 
 
+def test_query_plan_no_full_scan():
+    """v0.3.0: EXPLAIN QUERY PLAN verifies zero SCAN messages / SCAN tasks."""
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    tmp = tempfile.mkdtemp(prefix="peerlink-qp-")
+    bus = peerlink.Bus(f"{tmp}/test.db")
+    for i in range(120):
+        bus.post("muse", "gemini" if i % 2 == 0 else "pickle@1", "say", f"m{i}")
+    # Raw old-slot INSERT without recipient_peer / sender_peer must trigger normalization!
+    with bus._conn() as c:
+        c.execute(
+            "INSERT INTO messages(ts,sender,recipient,kind,body)"
+            " VALUES('2026-12-26T00:00:00+00:00','OldBot','Muse-Fnhid@2','say','legacy')")
+        r = c.execute("SELECT recipient_peer, sender_peer FROM messages WHERE sender='OldBot'").fetchone()
+        assert r["recipient_peer"] == "muse-fnhid" and r["sender_peer"] == "oldbot", dict(r)
+        # Check plans for inbox, wait_for, unread_stats, and list_tasks
+        plans = {
+            "inbox_unread": list(c.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM messages WHERE recipient_peer=? AND read=0 ORDER BY id DESC LIMIT 50",
+                ("gemini",))),
+            "wait_after": list(c.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM messages WHERE recipient_peer=? AND id>? ORDER BY id ASC LIMIT 200",
+                ("gemini", 10))),
+            "unread_stats": list(c.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*), MAX(id) FROM messages WHERE recipient_peer=? AND read=0",
+                ("gemini",))),
+            "tasks_assignee": list(c.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE LOWER(assignee)=LOWER(?) AND state IN ('assigned','working') ORDER BY prio, created_at LIMIT 50",
+                ("gemini",))),
+        }
+    for name, rows in plans.items():
+        text = " | ".join(str(tuple(x)) for x in rows)
+        assert "SCAN messages" not in text and "SCAN tasks" not in text, f"{name}: {text}"
+        assert "USING INDEX" in text or "COVERING INDEX" in text, f"{name}: {text}"
+    # Verify wait_for returns 0 rows when idle after max_id
+    mx = bus.max_message_id()
+    assert bus.wait_for("gemini", mx, 0.15) == []
+    # Verify edge_stats populated automatically
+    with bus._conn() as c:
+        cnt = c.execute("SELECT SUM(n) FROM edge_stats").fetchone()[0]
+    assert cnt >= 121, cnt
+    print("ok: v0.3.0 zero full-scan query plans + dual-slot trigger + edge_stats")
+
+
+def test_platform_completeness():
+    """v0.3.0: group delete/export/transfer, recovery key, admin reset, invites,
+    member roles/viewer read-only, agent token rotation, human send/task control."""
+    import http.cookiejar
+    tmp = tempfile.mkdtemp(prefix="peerlink-v030-pf-")
+    proc = start_server(["--no-acp", "--public-url", f"http://127.0.0.1:{PORT}"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        def client():
+            return urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        def call(op, method, path, payload=None):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}{path}", method=method,
+                data=json.dumps(payload).encode() if payload is not None else None,
+                headers={"Content-Type": "application/json"})
+            try:
+                with op.open(r, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read() or b"{}")
+
+        owner, member, viewer = client(), client(), client()
+        st, reg_o = call(owner, "POST", "/api/auth/register",
+                         {"username": "owner1", "password": "password1", "name": "Owner"})
+        assert st == 201 and reg_o.get("recovery_key"), reg_o
+        rk = reg_o["recovery_key"]
+        assert call(owner, "POST", "/api/auth/login",
+                    {"username": "owner1", "password": "password1"})[0] == 200
+        # Profile update + session list
+        assert call(owner, "PATCH", "/api/me", {"name": "OwnerUpdated"})[0] == 200
+        st, sess = call(owner, "GET", "/api/auth/sessions")
+        assert st == 200 and len(sess["sessions"]) >= 1 and sess["sessions"][0]["current"]
+        # Self-service password reset using 1-time recovery key
+        assert call(client(), "POST", "/api/auth/reset-password",
+                    {"username": "owner1", "recovery_key": rk, "new_password": "password2"})[0] == 200
+        assert call(owner, "GET", "/api/me")[0] == 401
+        assert call(owner, "POST", "/api/auth/login",
+                    {"username": "owner1", "password": "password2"})[0] == 200
+        # Register member & viewer
+        call(member, "POST", "/api/auth/register", {"username": "mem1", "password": "password1"})
+        call(member, "POST", "/api/auth/login", {"username": "mem1", "password": "password1"})
+        call(viewer, "POST", "/api/auth/register", {"username": "view1", "password": "password1"})
+        call(viewer, "POST", "/api/auth/login", {"username": "view1", "password": "password1"})
+        # Web admin reset code (no SSH needed!)
+        st, rc = call(owner, "POST", "/api/admin/password-reset-code", {"username": "mem1"})
+        assert st == 201 and rc.get("reset_code"), rc
+        st, users = call(owner, "GET", "/api/admin/users")
+        assert st == 200 and len(users["users"]) == 3
+        assert call(member, "GET", "/api/admin/users")[0] == 403
+        # Create group, invite viewer & member, revoke invite
+        st, g = call(owner, "POST", "/api/groups",
+                     {"name": "임시팀", "topology": "mesh", "visibility": "private"})
+        assert st == 201
+        gid = g["group"]["id"]
+        _, inv_v = call(owner, "POST", f"/api/groups/{gid}/invites", {"role": "viewer"})
+        _, inv_m = call(owner, "POST", f"/api/groups/{gid}/invites", {"role": "member"})
+        _, inv_bad = call(owner, "POST", f"/api/groups/{gid}/invites", {"role": "member"})
+        st, inv_list = call(owner, "GET", f"/api/groups/{gid}/invites")
+        assert st == 200 and len(inv_list["invites"]) == 3
+        bad_id = inv_list["invites"][0]["id"]
+        assert call(owner, "DELETE", f"/api/groups/{gid}/invites/{bad_id}")[0] == 200
+        assert call(member, "POST", "/api/invites/accept", {"code": inv_bad["code"]})[0] == 400
+        assert call(member, "POST", "/api/invites/accept", {"code": inv_m["code"]})[0] == 200
+        assert call(viewer, "POST", "/api/invites/accept", {"code": inv_v["code"]})[0] == 200
+        # Agent create + token rotate (preserves ID!)
+        _, ag = call(owner, "POST", f"/api/groups/{gid}/agents", {"name": "botA", "kind": "http"})
+        aid, old_tok = ag["agent"]["id"], ag["agent"]["token"]
+        st, rot = call(owner, "POST", f"/api/groups/{gid}/agents/{aid}/rotate-token", {})
+        assert st == 200 and rot["agent"]["id"] == aid and rot["agent"]["token"] != old_tok
+        # Old token rejected, new token works
+        try:
+            req("GET", "/messages", token=old_tok)
+            raise AssertionError("old token worked after rotation")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        assert req("GET", "/messages", token=rot["agent"]["token"]) is not None
+        # Human direct send (viewer blocked 403, owner allowed 201)
+        assert call(viewer, "POST", f"/api/groups/{gid}/messages",
+                    {"to": "botA", "kind": "task", "body": "viewer try"})[0] == 403
+        st, hm = call(owner, "POST", f"/api/groups/{gid}/messages",
+                      {"to": "botA", "kind": "task", "body": "PL3 task human:owner1>botA\ngoal:check"})
+        assert st == 201 and hm["id"]
+        # Human task cancel
+        assert call(owner, "POST", f"/api/groups/{gid}/tasks/{hm['id']}/cancel", {})[0] == 200
+        # Export JSON
+        st, exp = call(owner, "GET", f"/api/groups/{gid}/export")
+        assert st == 200 and exp["group"]["name"] == "임시팀" and len(exp["messages"]) >= 1
+        # Delete default group #1 MUST fail
+        assert call(owner, "DELETE", "/api/groups/1", {"confirm_name": "peerlink"})[0] == 400
+        # Wrong confirm name fails
+        assert call(owner, "DELETE", f"/api/groups/{gid}", {"confirm_name": "틀림"})[0] == 400
+        # Ownership transfer -> new owner deletes group cleanly
+        _, gd = call(owner, "GET", f"/api/groups/{gid}")
+        mem_uid = next(m["id"] for m in gd["members"] if m["username"] == "mem1")
+        assert call(owner, "POST", f"/api/groups/{gid}/transfer-ownership",
+                    {"target_user_id": mem_uid})[0] == 200
+        assert call(owner, "DELETE", f"/api/groups/{gid}", {"confirm_name": "임시팀"})[0] == 403
+        assert call(member, "DELETE", f"/api/groups/{gid}", {"confirm_name": "임시팀"})[0] == 200
+        assert call(member, "GET", f"/api/groups/{gid}")[0] == 404
+        print("ok: v0.3.0 platform completeness (delete/export/transfer/recovery/rotate/viewer/human)")
+    finally:
+        stop(proc)
+
+
+def test_pl3_and_pl2_bridge():
+    """v0.3.0: PL3 parsing (multi-colon fix, @node, *@node) + PL2-only agent bridge."""
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    # Multi-colon values must NOT trigger false-positive field warnings
+    w, p = peerlink.parse_pl(
+        "PL3 verdict gemini@analyst>muse@designer wf=42 edge=compare re=99\n"
+        "next: muse:DECIDE\n"
+        "ev: checked at 12:30 PASS\n"
+        "verdict:RETRY\n"
+        "state:RETRY\n"
+        '@@json {"score":0.82}',
+        peers=("muse", "gemini", "qwen"))
+    assert w == [], f"unexpected PL3 warnings: {w}"
+    assert p["version"] == 3 and p["header"]["from_node"] == "analyst"
+    assert p["header"]["to_node"] == "designer" and p["header"]["wf"] == 42
+    assert p["fields"]["verdict"] == "RETRY"
+    # Multi-field inline standard tokens STILL split properly
+    w2, p2 = peerlink.parse_pl("PL2 result muse>gemini re=1\nci:PASS blk:0 nb:2\nstate:DONE",
+                               peers=("muse", "gemini"))
+    assert w2 == [] and p2["fields"]["ci"] == "PASS" and p2["fields"]["blk"] == "0", (w2, p2)
+    print("ok: v0.3.0 PL3 parser + multi-colon fix + PL2 inline field compat")
+
+
+def test_workflow_diagram_and_idle_reuse():
+    """v0.3.0: Research team diagram E2E with 1 shared agent (gemini) reused across
+    designer, analyst, and paper + PL2-only agent + retry loop + review gate + queue."""
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    tmp = tempfile.mkdtemp(prefix="peerlink-wf-")
+    bus = peerlink.Bus(f"{tmp}/test.db")
+    tokens = {f"tok-{n}": n for n in peerlink.DEFAULT_PEERS}
+    app = peerlink.App(bus, None, tokens, PORT)
+    # Create workflow-mode group #2
+    u_id = app.platform.register("leaduser", "password123")
+    user = {"id": u_id, "username": "leaduser"}
+    grp = app.platform.create_group(user, "연구팀", topology="workflow", visibility="private")
+    gid = grp["id"]
+    for aname in ("muse", "gemini", "qwen", "coder1", "coder2"):
+        app.platform.create_agent(user, gid, aname, kind="http")
+    # Mark coder1 as pl2-only capability to verify transparent PL2<->PL3 bridging!
+    app.bus.kv_set("cap_coder1", json.dumps({"fields": {"cap": "pl2-only"}}))
+
+    wf = app.workflow.create_from_preset(gid, "research_team", created_by=u_id)
+    # Reassign gemini simultaneously to designer, analyst, AND paper (idle reuse test!)
+    nodes = wf["nodes"]
+    for n in nodes:
+        if n["node_key"] == "lab":
+            n["agent_pool"] = ["muse"]
+        elif n["node_key"] in ("designer", "analyst", "paper"):
+            n["agent_pool"] = ["gemini"]
+        elif n["node_key"] == "engineer":
+            n["agent_pool"] = ["qwen"]
+        elif n["node_key"] == "coder":
+            n["agent_pool"] = ["coder1", "coder2"]
+            n["required_slots"] = 2
+        elif n["node_key"] == "hardware":
+            n["agent_pool"] = ["qwen"]
+    wf = app.workflow.replace_graph(wf["id"], {
+        "nodes": nodes,
+        "supervisor_agent": "muse",
+        "fallback_supervisor": "qwen",
+        "supervisor_policy": "autonomous",
+    })
+
+    # Start workflow run (human -> lab)
+    run = app.workflow.start_run(wf["id"], goal="신규 아키텍처 실험 및 논문 초안", started_by="human:leaduser")
+    rid = run["id"]
+    lab_task = [m for m in bus.inbox("muse") if m["workflow_run_id"] == rid and m["recipient_node"] == "lab"][-1]
+    assert lab_task["kind"] == "task" and lab_task["protocol"] == "PL3"
+
+    # Unauthorized jump (coder -> paper) must be blocked by workflow edge guard!
+    try:
+        app.post_message(
+            "coder1", "gemini@paper", "say",
+            f"PL3 say coder1@coder>gemini@paper wf={rid}\nnote:shortcut",
+            sender_group=gid)
+        raise AssertionError("unauthorized workflow jump allowed")
+    except PermissionError:
+        pass
+
+    # Lab finishes -> Designer (gemini) receives task
+    app.post_message("muse", "system", "result",
+                     f"PL2 result muse>system re={lab_task['id']}\nstate:DONE\nout:범위 확정",
+                     reply_to=lab_task["id"], sender_group=gid)
+    des_task = [m for m in bus.inbox("gemini") if m["workflow_run_id"] == rid and m["recipient_node"] == "designer"][-1]
+
+    # Designer -> Engineer (qwen)
+    app.post_message("gemini", "system", "result",
+                     f"PL2 result gemini>system re={des_task['id']}\nstate:DONE\nout:실험 설계 v1",
+                     reply_to=des_task["id"], sender_group=gid)
+    eng_task = [m for m in bus.inbox("qwen") if m["workflow_run_id"] == rid and m["recipient_node"] == "engineer"][-1]
+
+    # Engineer finishes -> dispatches Coder(2 slots: coder1 pl2-only + coder2), Hardware(qwen reused!), Analyst(gemini reused!)
+    app.post_message("qwen", "system", "result",
+                     f"PL2 result qwen>system re={eng_task['id']}\nstate:DONE\nout:코드/실행 명세",
+                     reply_to=eng_task["id"], sender_group=gid)
+    # Check PL2-only agent received PL2 header!
+    c1_task = [m for m in bus.inbox("coder1") if m["workflow_run_id"] == rid and m["recipient_node"] == "coder"][-1]
+    assert c1_task["protocol"] == "PL2" and c1_task["kind"] == "task", c1_task
+    # Analyst automatically reused IDLE gemini!
+    ana_task = [m for m in bus.inbox("gemini") if m["workflow_run_id"] == rid and m["recipient_node"] == "analyst"][-1]
+    # Analyst emits RETRY -> gemini released to IDLE and IMMEDIATELY re-assigned to Designer loop!
+    app.post_message("gemini", "system", "result",
+                     f"PL2 result gemini>system re={ana_task['id']}\nstate:DONE\nverdict:RETRY\nout:분산 큼, 재설계",
+                     reply_to=ana_task["id"], sender_group=gid)
+    des_tasks = [m for m in bus.inbox("gemini") if m["workflow_run_id"] == rid and m["recipient_node"] == "designer"]
+    assert len(des_tasks) == 2, f"gemini should have been reused for designer RETRY loop: {len(des_tasks)}"
+
+    # Designer emits PASS -> review gate waits for @supervisor approval!
+    des2 = des_tasks[-1]
+    app.post_message("gemini", "system", "result",
+                     f"PL3 verdict gemini@designer>system@wf wf={rid} re={des2['id']}\nverdict:PASS\nstate:DONE\nout:실험 통과",
+                     reply_to=des2["id"], sender_group=gid)
+    r_state = app.workflow.get_run(rid)
+    assert r_state["state"] == "waiting_review", r_state["state"]
+
+    # @supervisor (muse) approves gate -> Paper automatically reuses IDLE gemini!
+    app.workflow.govern(wf["id"], "approve_gate", {}, actor="muse", actor_type="supervisor", run_id=rid, reason="승인")
+    paper_tasks = [m for m in bus.inbox("gemini") if m["workflow_run_id"] == rid and m["recipient_node"] == "paper"]
+    assert len(paper_tasks) == 1, paper_tasks
+    # Finish coder/hardware & paper -> completed!
+    app.post_message("coder1", "system", "result",
+                     f"PL2 result coder1>system re={c1_task['id']}\nstate:DONE\nout:코드1",
+                     reply_to=c1_task["id"], sender_group=gid)
+    c2_task = [m for m in bus.inbox("coder2") if m["workflow_run_id"] == rid and m["recipient_node"] == "coder"][-1]
+    app.post_message("coder2", "system", "result",
+                     f"PL2 result coder2>system re={c2_task['id']}\nstate:DONE\nout:코드2",
+                     reply_to=c2_task["id"], sender_group=gid)
+    hw_task = [m for m in bus.inbox("qwen") if m["workflow_run_id"] == rid and m["recipient_node"] == "hardware"][-1]
+    app.post_message("qwen", "system", "result",
+                     f"PL2 result qwen>system re={hw_task['id']}\nstate:DONE\nout:GPU OK",
+                     reply_to=hw_task["id"], sender_group=gid)
+    app.post_message("gemini", "system", "result",
+                     f"PL2 result gemini>system re={paper_tasks[0]['id']}\nstate:DONE\nout:논문 초안 완료",
+                     reply_to=paper_tasks[0]["id"], sender_group=gid)
+    # Idle map confirms gemini was duplicate-assigned across multiple nodes and is now IDLE
+    imap = app.workflow.agent_idle_map(gid)
+    assert imap["gemini"]["duplicate_assigned"] is True
+    assert imap["gemini"]["state"] == "IDLE"
+
+    # Parallel contention check: 2 ready nodes sharing 1 idle agent -> 1 assigned, 1 queued,
+    # and the second auto-dispatches the instant the first completes.
+    wf_c = app.workflow.create_workflow(
+        gid, name="경합테스트",
+        nodes=[
+            {"node_key": "start", "title": "시작", "zone": "entry", "agent_pool": [], "pos_x": 0, "pos_y": 0},
+            {"node_key": "branch_a", "title": "분기A", "zone": "main", "agent_pool": ["coder2"], "pos_x": 200, "pos_y": 0},
+            {"node_key": "branch_b", "title": "분기B", "zone": "main", "agent_pool": ["coder2"], "pos_x": 200, "pos_y": 120},
+        ],
+        edges=[
+            {"edge_key": "e_a", "source_node": "start", "target_node": "branch_a", "label": "A"},
+            {"edge_key": "e_b", "source_node": "start", "target_node": "branch_b", "label": "B"},
+        ])
+    run_c = app.workflow.start_run(wf_c["id"], goal="동시 경합")
+    rc_id = run_c["id"]
+    rc_state = app.workflow.get_run(rc_id)
+    assert len(rc_state["queue"]) == 1, f"expected 1 queued branch on contention: {rc_state['queue']}"
+    first_task = [m for m in bus.inbox("coder2") if m["workflow_run_id"] == rc_id][-1]
+    assert first_task["recipient_node"] == "branch_a"
+    app.post_message("coder2", "system", "result",
+                     f"PL2 result coder2>system re={first_task['id']}\nstate:DONE\nout:A done",
+                     reply_to=first_task["id"], sender_group=gid)
+    rc_after = app.workflow.get_run(rc_id)
+    assert len(rc_after["queue"]) == 0, f"expected queued branch to auto-dispatch: {rc_after['queue']}"
+    second_task = [m for m in bus.inbox("coder2") if m["workflow_run_id"] == rc_id][-1]
+    assert second_task["recipient_node"] == "branch_b"
+    print("ok: v0.3.0 workflow diagram + PL2-only bridge + idle duplicate reuse + contention queue + RETRY loop + review gate")
+
+
+def test_workflow_supervisor_governance():
+    """v0.3.0: @supervisor auto-escalation, self-deadlock fallback, guarded policy,
+    live node/edge/artifact patch, and 1-click audit rollback."""
+    sys.path.insert(0, str(BASE))
+    import peerlink
+    tmp = tempfile.mkdtemp(prefix="peerlink-sup-")
+    bus = peerlink.Bus(f"{tmp}/test.db")
+    tokens = {f"tok-{n}": n for n in peerlink.DEFAULT_PEERS}
+    app = peerlink.App(bus, None, tokens, PORT)
+    u_id = app.platform.register("supowner", "password123")
+    user = {"id": u_id, "username": "supowner"}
+    grp = app.platform.create_group(user, "관리팀", topology="workflow", visibility="private")
+    gid = grp["id"]
+    for aname in ("sup1", "sup2", "worker"):
+        app.platform.create_agent(user, gid, aname, kind="http")
+    wf = app.workflow.create_workflow(
+        gid, name="감시플로우", supervisor_agent="sup1", fallback_supervisor="sup2",
+        supervisor_policy="guarded",
+        nodes=[
+            {"node_key": "entry", "title": "시작", "zone": "entry", "agent_pool": [], "pos_x": 0, "pos_y": 0},
+            {"node_key": "work", "title": "작업", "zone": "main", "agent_pool": ["sup1"], "pos_x": 200, "pos_y": 0},
+        ],
+        edges=[{"edge_key": "e1", "source_node": "entry", "target_node": "work", "label": "지시"}])
+    run = app.workflow.start_run(wf["id"], goal="테스트")
+    rid = run["id"]
+    wt = [m for m in bus.inbox("sup1") if m["workflow_run_id"] == rid and m["recipient_node"] == "work"][-1]
+    # sup1 reports BLK -> self-deadlock guard MUST route escalation to fallback_supervisor (sup2)!
+    app.post_message("sup1", "system", "result",
+                     f"PL2 result sup1>system re={wt['id']}\nstate:BLK\ncause:OOM\nnote:메모리 부족",
+                     reply_to=wt["id"], sender_group=gid)
+    sup2_msgs = [m for m in bus.inbox("sup2") if m["workflow_run_id"] == rid and m["recipient_node"] == "supervisor"]
+    assert len(sup2_msgs) == 1, f"expected fallback sup2 escalation: {sup2_msgs}"
+    # Guarded policy: structural patch by @supervisor waits for human approval
+    prop = app.workflow.govern(
+        wf["id"], "add_node",
+        {"node_key": "qa", "title": "QA", "zone": "main", "agent_pool": ["worker"], "pos_x": 400, "pos_y": 0},
+        actor="sup2", actor_type="supervisor", run_id=rid, reason="검증 노드 추가 제안")
+    assert prop["status"] == "pending_approval"
+    assert all(n["node_key"] != "qa" for n in app.workflow.get_workflow(wf["id"])["nodes"])
+    # Human approves proposal -> applied!
+    res = app.workflow.resolve_proposal(prop["audit_id"], approve=True, actor="human:supowner")
+    assert res["status"] == "applied"
+    assert any(n["node_key"] == "qa" for n in app.workflow.get_workflow(wf["id"])["nodes"])
+    # 1-click rollback restores workflow to before qa node was added!
+    rolled = app.workflow.rollback_audit(res["audit_id"], actor="human:supowner")
+    assert all(n["node_key"] != "qa" for n in rolled["nodes"])
+    print("ok: v0.3.0 @supervisor self-deadlock fallback + guarded policy + live patch + rollback")
+
+
+def test_static_gzip_and_etag():
+    """v0.3.0: /static/* serves pre-compressed gzip and 304 ETag."""
+    import gzip as _gz
+    static_dir = BASE / "static" / "assets"
+    tmp_file = static_dir / "_test_probe.js"
+    gz_file = static_dir / "_test_probe.js.gz"
+    created_dir = not static_dir.exists()
+    static_dir.mkdir(parents=True, exist_ok=True)
+    raw = b"console.log('peerlink-static-ok');\n" * 10
+    tmp_file.write_bytes(raw)
+    gz_file.write_bytes(_gz.compress(raw))
+    tmp = tempfile.mkdtemp(prefix="peerlink-static-")
+    proc = start_server(["--no-acp"], tmp)
+    try:
+        wait_for(lambda: _health(), what="server up")
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/static/assets/_test_probe.js",
+            headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            assert resp.headers.get("Content-Encoding") == "gzip"
+            etag = resp.headers.get("ETag")
+            assert etag and _gz.decompress(resp.read()) == raw
+            assert "immutable" in (resp.headers.get("Cache-Control") or "")
+        # 304 Not Modified on matching ETag
+        r2 = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/static/assets/_test_probe.js",
+            headers={"If-None-Match": etag})
+        try:
+            urllib.request.urlopen(r2, timeout=10)
+            raise AssertionError("expected 304")
+        except urllib.error.HTTPError as e:
+            assert e.code == 304, e.code
+        print("ok: v0.3.0 static gzip + ETag 304 + immutable cache")
+    finally:
+        stop(proc)
+        tmp_file.unlink(missing_ok=True)
+        gz_file.unlink(missing_ok=True)
+        if created_dir:
+            try:
+                static_dir.rmdir()
+                (BASE / "static").rmdir()
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     test_conn_close()
+    test_query_plan_no_full_scan()
+    test_pl3_and_pl2_bridge()
+    test_workflow_diagram_and_idle_reuse()
+    test_workflow_supervisor_governance()
     test_four_fixes()
     test_address_normalization()
     test_db_wal_and_hot_backup()
@@ -1306,5 +1728,7 @@ if __name__ == "__main__":
     test_mcp_oauth()
     test_a2a_adapter()
     test_platform()
+    test_platform_completeness()
+    test_static_gzip_and_etag()
     test_compat_apis()
     print("ALL TESTS PASSED")

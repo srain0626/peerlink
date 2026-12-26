@@ -266,3 +266,26 @@ state:CANCELLED
   모두 같은 에이전트로 매칭한다.
 - health는 전 그룹 에이전트(`agents`: online/last_seen/unread/tasks/위반/
   limit/cap, `groups`: 대표·구성원)를 노출한다.
+
+---
+
+# PL3 — 워크플로우 · 역할 주소 · 총괄 관리 프로토콜 (2026-12-26, v0.3.0)
+
+`PL1`·`PL2`를 100% 하위호환으로 유지하면서, 노드 기반 워크플로우(`topology=workflow`)와
+유휴 에이전트 다중 노드 중복 할당, `@supervisor` 제어 평면을 지원하는 확장 규약이다.
+
+## 형식
+
+```
+PL3 <kind> <from>[@<from_node>]><to>[@<to_node>] [wf=<run_id>] [edge=<edge_key>] [re=<msg_id>] [prio=0..3]
+<field>: <value>
+...
+@@json {"structured": "payload"}
+```
+
+- **역할 주소**: `<agent>@<node_key>`, `*@<node_key>`(해당 노드 유휴 에이전트 자동 바인딩), `*@supervisor`(주/예비 관리 에이전트 자동 라우팅). 숫자 접미사(`@2`)는 그룹 간 주소, 영문 시작 접미사(`@designer`)는 워크플로우 노드 키로 구분한다.
+- **추가 `kind`**: `stage`, `artifact`, `verdict`, `consult`, `escalate`, `govern`.
+- **추가 표준 필드**: `wf`, `edge`, `node`, `role`, `goal`, `in`, `art`, `out`, `verdict`, `iter`, `slot`, `target`, `op`, `policy`, `gate`, `reason`.
+- **추가 상태 코드**: `ASSIGNED`, `QUEUED`, `REVIEW`, `APPROVED`, `REJECTED`, `RETRY`, `IDLE`, `BUSY`, `PAUSED`.
+- **다중 콜론 파싱 개선**: 공백으로 구분된 모든 토큰의 `:` 앞 키가 표준 필드일 때만 다중 필드로 분할한다(`next: muse:DECIDE`, `ev: 12:30 PASS` 등 오경고 제거).
+- **투명 PL2↔PL3 브리징**: 기존 `PL2` 전용 클라이언트(`cap: pl2-only`, `qwen` 브리지 등)에는 전송 레벨 `kind="task"`와 `PL2` 헤더로 자동 변환해 전달하며, `PL1`/`PL2` 회신도 `re=<원본id>`로 워크플로우 상태를 자동 전이시킨다.

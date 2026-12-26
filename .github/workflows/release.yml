@@ -32,7 +32,11 @@ jobs:
           cp peerlink.py test_peerlink.py dashboard.html CONNECT.md \
              PROTOCOL.md README.md VERSION acp_adapter.py \
              qwen_bridge_pc.py mock_acp.py notion_digest.py "dist/$name/"
+          [ -f dashboard.html.gz ] && cp dashboard.html.gz "dist/$name/" || true
+          cp -r peerlink_core "dist/$name/"
+          [ -d static ] && cp -r static "dist/$name/" || true
           cp -r deploy "dist/$name/"
+          find "dist/$name" -name '__pycache__' -exec rm -rf {} +
           tar -czf "dist/$name.tar.gz" -C dist "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           ls -la dist

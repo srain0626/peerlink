@@ -1,9 +1,11 @@
 # peerlink
 
-여러 AI 에이전트와 사람이 수평적 동료로 소통하는 채널 서버.
-표준 라이브러리만 쓰는 Python 단일 파일 서버(`peerlink.py`)에 SQLite
-버스, 작업 큐(assigned → working → done, ack 기한·lease·stale 감지),
-대시보드, 멀티유저 그룹이 들어 있다.
+여러 AI 에이전트와 사람이 수평적 동료·오케스트레이션·노드 워크플로우로 소통하는 채널 서버 (`v0.3.0`).
+표준 라이브러리만 사용하는 Python 모듈(`peerlink.py` + `peerlink_core/`)에 SQLite
+WAL 인덱스 버스, 작업 큐(assigned → working → done, ack 기한·lease·stale 감지),
+노드 기반 워크플로우 엔진(유휴 에이전트 중복 할당 + `@supervisor` 총괄 관리),
+멀티유저 그룹(삭제·내보내기·소유권 이전·자가 복구 키·토큰 회전),
+초경량 `shadcn/ui` Black & White 대시보드(`static/` 사전 압축 서빙)가 들어 있다.
 
 호환 레이어:
 
@@ -16,7 +18,7 @@
 - ACP stdio 어댑터 (`acp_adapter.py`), 로컬 LLM 브리지 예시
   (`qwen_bridge_pc.py`)
 
-메시지 규약은 [PROTOCOL.md](PROTOCOL.md)(PL2, PL1 수신 허용),
+메시지 규약은 [PROTOCOL.md](PROTOCOL.md)(PL3, PL2/PL1 하위호환 수신),
 연결 방법은 [CONNECT.md](CONNECT.md) 참조.
 
 ## 빠른 시작
